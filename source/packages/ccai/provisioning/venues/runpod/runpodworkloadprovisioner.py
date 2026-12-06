@@ -42,7 +42,8 @@ from ccai.provisioning.venues.runpod.rperrors import (
     ConfirmationRequiredError, RpCapacityError, RpValidationError
 )
 from ccai.provisioning.venues.runpod.rpinventory import RpInventory
-from ccai.provisioning.venues.runpod.rpnaming import pod_name
+from ccai.provisioning.venues.runpod.rpnaming import run_pod_name
+from ccai.provisioning.venues.runpod.rpownership import index_run_pods
 from ccai.provisioning.venues.runpod.rpplanbuilder import RpPlanBuilder
 from ccai.provisioning.venues.runpod.rpresolver import RpResolver
 from ccai.provisioning.venues.runpod.rpsidecartag import RpSidecarTag
@@ -229,8 +230,8 @@ class RunpodWorkloadProvisioner(WorkloadProvisioner):
                 err_msg_lines.append("GPU TYPE: {}".format(gpu_type_id))
                 raise RpCapacityError(os.linesep.join(err_msg_lines))
 
-            secure_dcs = getattr(entry, "secure_data_centers", [])
-            if len(secure_dcs) == 0 or data_center not in secure_dcs:
+            if self._offers_secure_capacity(entry=entry,
+                                            data_center=data_center) is False:
                 err_msg_lines = ["No Secure Cloud capacity is available for "
                                  "the requested GPU type and region."]
                 err_msg_lines.append("GPU TYPE: {}".format(gpu_type_id))
@@ -239,6 +240,34 @@ class RunpodWorkloadProvisioner(WorkloadProvisioner):
                 raise RpCapacityError(os.linesep.join(err_msg_lines))
 
         return
+
+    def _offers_secure_capacity(self, *, entry: Any,
+                                data_center: str) -> bool:
+        """
+            Decide whether a GPU-type record offers Secure Cloud capacity in
+            a data center.
+
+            REST v2 GPU-type records (restclient-runpod 2.x) carry a
+            ``secure`` flag (``offers_secure_cloud``) and no per-data-center
+            lists; a record that lists Secure Cloud data centers is checked
+            against the requested one as well.
+
+            :param entry: The GPU-type record.
+            :param data_center: The requested data center id.
+
+            :returns: ``True`` when Secure Cloud capacity is offered.
+        """
+        secure_dcs = list(getattr(entry, "secure_data_centers", []) or [])
+        if len(secure_dcs) > 0:
+            rtnval = data_center in secure_dcs
+            return rtnval
+
+        offers = getattr(entry, "offers_secure_cloud", None)
+        if offers is None:
+            offers = getattr(entry, "secure_cloud", None)
+
+        rtnval = offers is True
+        return rtnval
 
     # ------------------------------------------------------------------
     # plan
@@ -420,15 +449,14 @@ class RunpodWorkloadProvisioner(WorkloadProvisioner):
         if self._vpn_control_plane is None:
             return
 
-        run_short = self._spec.run_id_short
         realised_names: Dict[str, bool] = {}
         for resource in resources:
             if resource.kind == "Pod":
                 realised_names[resource.name] = True
 
         for workload_name in self._spec.vpn_joins.keys():
-            device_id = pod_name(workload_name=workload_name,
-                                 run_id_short=run_short)
+            device_id = run_pod_name(workload_name=workload_name,
+                                     run_id=self._spec.run_id)
             if device_id not in realised_names:
                 continue
             if device_id not in self._registered_vpn_devices:
@@ -502,13 +530,12 @@ class RunpodWorkloadProvisioner(WorkloadProvisioner):
 
     def _index_pods(self) -> Dict[str, Any]:
         """
-            Build a name-keyed index of the live RunPod pods.
+            Index the live RunPod pods owned by the run.
 
-            :returns: A dictionary mapping pod name to pod record.
+            :returns: A dictionary mapping run-scoped pod name to pod record.
         """
-        rtnval: Dict[str, Any] = {}
-        for pod in self._runpod_client.list_pods():
-            rtnval[pod.name] = pod
+        rtnval = index_run_pods(spec=self._spec,
+                                pods=self._runpod_client.list_pods())
         return rtnval
 
     def _persist_tags(self, *,

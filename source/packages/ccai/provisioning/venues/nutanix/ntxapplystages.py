@@ -12,6 +12,8 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import copy
+
 from typing import Any, Dict, List, Optional
 
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
@@ -19,6 +21,7 @@ from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
 
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 from ccai.provisioning.venues.nutanix.nutanixspec import NutanixSpec
 from ccai.provisioning.venues.nutanix.nutanixvenueconfig import (
     NutanixVenueConfig
@@ -29,16 +32,59 @@ from ccai.provisioning.venues.nutanix.ntxcategorytranslator import (
 from ccai.provisioning.venues.nutanix.ntxcloudinitrenderer import (
     NtxCloudInitRenderer
 )
-from ccai.provisioning.venues.nutanix.ntxnaming import resource_name_for
+from ccai.provisioning.venues.nutanix.ntxnaming import (
+    SG_MEMBER_VALUE, find_run_vm, resource_name_for, sg_category_key
+)
 from ccai.provisioning.venues.nutanix.ntxresolver import NtxResolver
 
 from ccai.restclient.nutanix.specs.nutanixspecs import (
-    SecurityPolicySpec, SubnetSpec, VmSpec, VolumeGroupSpec, VpcSpec
+    SecurityPolicySpec, SubnetSpec, VmSpec, VolumeGroupSpec, VpcSpec,
+    flag_categories_mapping
 )
 
 
 # Mebibytes per gibibyte for neutral GB volume sizing.
 _MIB_PER_GIB = 1024
+
+
+def _flow_rule_item(*, rule: Any, cidr: str) -> Dict[str, Any]:
+    """
+        Build one Flow allow-list entry for a neutral rule and a CIDR.
+
+        :param rule: A CloudIngressRule / CloudEgressRule.
+        :param cidr: One of the rule's CIDRs.
+
+        :returns: The allow-list entry.
+    """
+    if "/" in cidr:
+        ip_part, prefix_part = cidr.split("/", 1)
+        prefix_length = int(prefix_part)
+    else:
+        ip_part = cidr
+        prefix_length = 32
+
+    item: Dict[str, Any] = {
+        "ip_subnet": {"ip": ip_part, "prefix_length": prefix_length},
+    }
+    protocol = getattr(rule, "protocol", "tcp")
+    protocol_token = str(getattr(protocol, "value", protocol)).upper()
+    from_port = getattr(rule, "from_port", 0)
+    to_port = getattr(rule, "to_port", from_port)
+    port_range_list = [{"start_port": from_port, "end_port": to_port}]
+    if protocol_token == "ALL":
+        item["protocol"] = "ALL"
+    elif protocol_token in ("ICMP", "ICMPV6"):
+        # An empty type/code entry admits every ICMP type.
+        item["protocol"] = "ICMP"
+        item["icmp_type_code_list"] = [{}]
+    elif protocol_token == "UDP":
+        item["protocol"] = "UDP"
+        item["udp_port_range_list"] = port_range_list
+    else:
+        item["protocol"] = "TCP"
+        item["tcp_port_range_list"] = port_range_list
+    rtnval = item
+    return rtnval
 
 
 class NtxApplyResult:
@@ -223,62 +269,55 @@ class NtxApplyStages:
         return
 
     @staticmethod
-    def _security_policy_resources(*, sg: Any) -> Dict[str, Any]:
+    def _security_policy_resources(*, sg: Any,
+                                   run_id: Optional[str] = None
+                                   ) -> Dict[str, Any]:
         """
             Translate a CloudSecurityGroup into a Prism Central Flow
             ``network_security_rule`` ``resources`` payload.
 
-            Each neutral ingress rule becomes one ``inbound_allow_list`` entry
-            per declared source CIDR, carrying the protocol and port range.
-            The prior behaviour passed ``rules={}``, so every Flow policy was
-            created empty and the declared security posture was silently
-            discarded.
+            The policy's ``target_group`` selects the VMs carrying the
+            group's Category (:func:`sg_category_key`), which apply puts on
+            every VM listing the group.  Each ingress rule becomes one
+            ``inbound_allow_list`` entry per declared source CIDR; a rule
+            without CIDRs is never widened to ``0.0.0.0/0`` (a ``source_sg``
+            rule is refused by validate).  Declared egress rules become the
+            ``outbound_allow_list``; with none declared, egress stays open.
 
             :param sg: The neutral :class:`CloudSecurityGroup`.
+            :param run_id: The provisioning run id (run-scoped Category key);
+                ``None`` uses the bare key.
 
             :returns: The ``resources`` sub-payload for the intent spec.
         """
         inbound: List[Dict[str, Any]] = []
-        ingress = getattr(sg, "ingress_rules", None)
-        if ingress is not None:
-            for entry in ingress:
-                protocol = getattr(entry, "protocol", "tcp")
-                from_port = getattr(entry, "from_port", 0)
-                to_port = getattr(entry, "to_port", from_port)
-                source_cidrs = getattr(entry, "source_cidrs", None)
-                if source_cidrs is None or len(source_cidrs) == 0:
-                    source_cidrs = ["0.0.0.0/0"]
+        for entry in getattr(sg, "ingress_rules", None) or []:
+            for cidr in getattr(entry, "source_cidrs", None) or []:
+                inbound.append(_flow_rule_item(rule=entry, cidr=cidr))
 
-                for cidr in source_cidrs:
-                    if "/" in cidr:
-                        ip_part, prefix_part = cidr.split("/", 1)
-                        prefix_length = int(prefix_part)
-                    else:
-                        ip_part = cidr
-                        prefix_length = 32
+        egress_rules = getattr(sg, "egress_rules", None) or []
+        outbound: List[Dict[str, Any]] = []
+        if len(egress_rules) == 0:
+            outbound.append({"peer_specification_type": "ALL"})
+        for entry in egress_rules:
+            for cidr in getattr(entry, "dest_cidrs", None) or []:
+                outbound.append(_flow_rule_item(rule=entry, cidr=cidr))
 
-                    item: Dict[str, Any] = {
-                        "ip_subnet": {"ip": ip_part,
-                                      "prefix_length": prefix_length},
-                    }
-                    protocol_token = protocol.upper()
-                    if protocol_token == "ALL":
-                        item["protocol"] = "ALL"
-                    else:
-                        item["protocol"] = protocol_token
-                        port_range_list = [{"start_port": from_port,
-                                            "end_port": to_port}]
-                        if protocol_token == "UDP":
-                            item["udp_port_range_list"] = port_range_list
-                        else:
-                            item["tcp_port_range_list"] = port_range_list
-                    inbound.append(item)
-
+        target_key = sg_category_key(sg_name=sg.name, run_id=run_id)
         resources: Dict[str, Any] = {
             "app_rule": {
                 "action": "APPLY",
+                "target_group": {
+                    "peer_specification_type": "FILTER",
+                    "default_internal_policy": "DENY_ALL",
+                    "filter": {
+                        "type": "CATEGORIES_MATCH_ALL",
+                        "kind_list": ["vm"],
+                        "params": {target_key: [SG_MEMBER_VALUE]},
+                    },
+                },
                 "inbound_allow_list": inbound,
-                "outbound_allow_list": [{"peer_specification_type": "ALL"}],
+                "outbound_allow_list": outbound,
             },
         }
         return resources
@@ -306,9 +345,14 @@ class NtxApplyStages:
                                            run_id=run_id)
             existed = venue_name in live_names
 
+            # The target group's Category must exist before the policy
+            # references it.
+            self._client.categories.ensure_category(
+                name=sg_category_key(sg_name=sg.name, run_id=run_id),
+                value=SG_MEMBER_VALUE, aspects=aspects)
             policy_spec = SecurityPolicySpec(
                 name=venue_name,
-                rules=self._security_policy_resources(sg=sg),
+                rules=self._security_policy_resources(sg=sg, run_id=run_id),
             )
             handle = self._client.security_policies.create(
                 spec=policy_spec, aspects=aspects
@@ -399,14 +443,14 @@ class NtxApplyStages:
         cluster_uuid = self._resolver.pick_cluster(aspects=aspects)
 
         live = self._client.vms.list(aspects=aspects)
-        live_by_name: Dict[str, Any] = {}
-        for vm in live:
-            live_by_name[vm.name] = vm
 
         for instance in spec.instances:
             venue_name = resource_name_for(spec_name=instance.name,
                                            run_id=run_id)
-            existing_vm = live_by_name.get(venue_name, None)
+            # Only a VM carrying this run's Category is adopted / resized.
+            existing_vm = find_run_vm(
+                live_vms=live, spec_name=instance.name, run_id=run_id,
+                category_translator=self._category_translator)
             if existing_vm is not None:
                 self._reconcile_vm(instance=instance,
                                    existing_vm=existing_vm,
@@ -425,13 +469,19 @@ class NtxApplyStages:
             categories = self._category_translator.ensure(
                 neutral_tags=instance.tags, run_id=run_id, aspects=aspects
             )
+            # Membership of each listed security group's Flow policy.
+            for sg_name in instance.security_groups or []:
+                key = sg_category_key(sg_name=sg_name, run_id=run_id)
+                self._client.categories.ensure_category(
+                    name=key, value=SG_MEMBER_VALUE, aspects=aspects)
+                categories[key] = SG_MEMBER_VALUE
             subnet_uuids = self._subnet_uuids_for(spec=spec,
                                                   instance=instance,
                                                   run_id=run_id,
                                                   aspects=aspects)
             user_data = self._render_user_data(
                 spec=spec, instance=instance, venue_name=venue_name,
-                vpn_control_plane=vpn_control_plane,
+                vpn_control_plane=vpn_control_plane, aspects=aspects,
             )
 
             vm_spec = VmSpec(
@@ -504,14 +554,26 @@ class NtxApplyStages:
             result.skipped.append(instance.name)
             return
 
-        update_spec = VmSpec(
-            name=existing_vm.name, cluster_uuid=cluster_uuid,
-            num_vcpus=desired_vcpus,
-            num_cores_per_vcpu=hardware["num_cores_per_vcpu"],
-            memory_mib=desired_memory_mib,
-        )
-        handle = self._client.vms.update(vm_uuid=existing_vm.uuid,
-                                         spec=update_spec, aspects=aspects)
+        # Prism v3 PUT replaces the whole intent spec: start from the live
+        # spec (NICs, disks, guest customisation, categories) and change
+        # only the CPU / memory fields.  A fresh VmSpec would drop the VM's
+        # NICs and disks.
+        current = self._client.get_entity(
+            entity="vms", entity_uuid=existing_vm.uuid,
+            action="get vm for resize", aspects=aspects)
+        payload: Dict[str, Any] = {
+            "spec": copy.deepcopy(current.get("spec", {})),
+            "metadata": flag_categories_mapping(
+                metadata=copy.deepcopy(current.get("metadata", {}))),
+            "api_version": current.get("api_version", "3.1.0"),
+        }
+        resources = payload["spec"].setdefault("resources", {})
+        resources["num_sockets"] = desired_vcpus
+        resources["num_vcpus_per_socket"] = hardware["num_cores_per_vcpu"]
+        resources["memory_size_mib"] = desired_memory_mib
+        handle = self._client.put_intent(
+            entity="vms", entity_uuid=existing_vm.uuid, payload=payload,
+            action="resize vm", aspects=aspects)
         vm_uuid = handle.result_entity_uuid(aspects=aspects)
         if vm_uuid is None:
             vm_uuid = existing_vm.uuid
@@ -554,8 +616,8 @@ class NtxApplyStages:
 
     def _render_user_data(self, *, spec: NutanixSpec,
                           instance: CloudInstance, venue_name: str,
-                          vpn_control_plane: Optional[Any]
-                          ) -> Optional[str]:
+                          vpn_control_plane: Optional[Any],
+                          aspects: Any = None) -> Optional[str]:
         """
             Render the base64 cloud-init user_data for a VM.
 
@@ -563,14 +625,15 @@ class NtxApplyStages:
             :param instance: The neutral :class:`CloudInstance`.
             :param venue_name: The venue-side VM name / hostname.
             :param vpn_control_plane: Optional ``IVPNControlPlane`` impl.
+            :param aspects: Behaviour control passed to the key mint.
 
             :returns: The base64 user_data string, or ``None``.
         """
-        authkey = ""
-        if instance.vpn_join is not None and vpn_control_plane is not None:
-            minted = getattr(vpn_control_plane, "minted_authkey", "")
-            if minted is not None:
-                authkey = minted
+        # One single-use key per new VPN-joined VM (MYT-076); a vpn_join
+        # without a control plane raises ConfigurationError.
+        authkey = mint_vpn_authkey(instance=instance,
+                                   vpn_control_plane=vpn_control_plane,
+                                   aspects=aspects) or ""
 
         rtnval = self._cloud_init_renderer.render(
             instance=instance, keypairs=spec.keypairs, authkey=authkey,

@@ -18,7 +18,12 @@ from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
 
-from ccai.provisioning.venues.runpod.rpnaming import belongs_to_run
+from ccai.provisioning.venues.runpod.rpapplystages import (
+    pod_status_attributes
+)
+from ccai.provisioning.venues.runpod.rpownership import (
+    index_run_pods, index_run_volumes
+)
 from ccai.provisioning.venues.runpod.rpsidecartag import RpSidecarTag
 
 
@@ -26,9 +31,9 @@ class RpInventory:
     """
         Enumerates the RunPod resources that belong to a run.
 
-        :meth:`list_run` discovers Pods and Network Volumes by the
-        ``-<run-id-short>`` name suffix and emits :class:`ProvisionedResource`
-        records. A Pod record carries the public IP when one is allocated and
+        :meth:`list_run` discovers Pods and Network Volumes by their exact
+        run-scoped names (:mod:`rpownership`) and emits
+        :class:`ProvisionedResource` records. A Pod record carries the public IP when one is allocated and
         the overlay (VPN) IP when it is recorded. Sidecar tags are recovered
         and attached to each Pod record.
     """
@@ -48,19 +53,13 @@ class RpInventory:
         if overlay_ips is not None:
             effective_overlay = overlay_ips
 
-        run_short = spec.run_id_short
         sidecar = RpSidecarTag(runid=spec.run_id)
 
         rtnval: List[ProvisionedResource] = []
 
-        for pod in client.list_pods():
-            if not belongs_to_run(resource_name=pod.name,
-                                  run_id_short=run_short):
-                continue
-
-            attributes: Dict[str, Any] = {
-                "desired_status": getattr(pod, "desired_status", ""),
-            }
+        owned_pods = index_run_pods(spec=spec, pods=client.list_pods())
+        for pod in owned_pods.values():
+            attributes: Dict[str, Any] = pod_status_attributes(pod=pod)
             public_ip = getattr(pod, "public_ip", None)
             if public_ip is not None:
                 attributes["public_ip"] = public_ip
@@ -76,10 +75,9 @@ class RpInventory:
                                               attributes=attributes,
                                               tags=tags))
 
-        for volume in client.list_network_volumes():
-            if not belongs_to_run(resource_name=volume.name,
-                                  run_id_short=run_short):
-                continue
+        owned_volumes = index_run_volumes(
+            spec=spec, volumes=client.list_network_volumes())
+        for volume in owned_volumes.values():
 
             volume_attributes: Dict[str, Any] = {
                 "size_gb": getattr(volume, "size_gb", 0),

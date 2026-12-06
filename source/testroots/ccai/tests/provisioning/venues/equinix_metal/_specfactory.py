@@ -39,8 +39,8 @@ _PUBLIC_KEY = (
 def basic_spec(*, with_vpn: bool = False,
                size: str = "c3.medium.x86",
                accelerators: Optional[List[CloudAcceleratorSpec]] = None,
-               interconnect: Optional[CloudInterconnect] = None
-               ) -> MetalSpec:
+               interconnect: Optional[CloudInterconnect] = None,
+               with_network: bool = True) -> MetalSpec:
     """
         Build a baseline MetalSpec with one network + subnet + keypair +
         instance.
@@ -49,6 +49,9 @@ def basic_spec(*, with_vpn: bool = False,
         :param size: Neutral size hint or Metal plan slug.
         :param accelerators: Optional accelerator list.
         :param interconnect: Optional CloudInterconnect.
+        :param with_network: When False the spec declares no network /
+            subnet (the venue rejects them in validate, MYT-413).
+
 
         :returns: A MetalSpec.
     """
@@ -74,6 +77,8 @@ def basic_spec(*, with_vpn: bool = False,
         tags={"ccai:purpose": "test"},
     )
 
-    rtnval = MetalSpec(networks=[network], subnets=[subnet],
+    networks = [network] if with_network is True else []
+    subnets = [subnet] if with_network is True else []
+    rtnval = MetalSpec(networks=networks, subnets=subnets,
                        keypairs=[keypair], instances=[instance])
     return rtnval

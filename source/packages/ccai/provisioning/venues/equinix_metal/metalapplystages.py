@@ -387,7 +387,7 @@ class MetalApplyStages:
 
     def ensure_device(self, *, desired: CloudInstance, run_id: str,
                       ssh_key_ids: List[str], authkey: Optional[str],
-                      aspects: Any) -> ProvisionedResource:
+                      aspects: Any, index: int = 0) -> ProvisionedResource:
         """
             Match-then-act create-or-reuse for a Device (bare-metal server).
 
@@ -400,6 +400,7 @@ class MetalApplyStages:
             :param ssh_key_ids: Project SSH-key ids to install.
             :param authkey: Pre-minted VPN authkey (when vpn_join is set).
             :param aspects: Aspects.
+            :param index: The instance's position in the spec.
 
             :returns: A ProvisionedResource.
             :raises: MetalCapacityError
@@ -424,9 +425,12 @@ class MetalApplyStages:
             arch=desired.image.architecture,
         )
 
+        # MYT-081: the key is minted by the provisioner; there is no
+        # placeholder (a vpn_join without a key never reaches here).
         userdata = self._renderer.render(
             instance=desired,
-            authkey=authkey if authkey is not None else "PLACEHOLDER",
+            authkey=authkey if authkey is not None else "",
+            index=index, run_id=run_id,
         )
 
         neutral_tags = base_resource_tags(

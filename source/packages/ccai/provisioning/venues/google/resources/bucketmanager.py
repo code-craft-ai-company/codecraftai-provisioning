@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ccai.restclient.google import storageclient as storage
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudobjectbucket import (
     CloudObjectBucket
 )
@@ -29,7 +30,7 @@ from ccai.provisioning.venues.google.gcpidempotency import (
     belongs_to_run
 )
 from ccai.provisioning.venues.google.gcptagging import (
-    base_resource_labels, from_labels, RESOURCE_NAME_LABEL_KEY
+    owner_resource_name, base_resource_labels, from_labels
 )
 
 
@@ -160,27 +161,32 @@ class BucketManager:
         )
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned GCS bucket for the run.
 
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the operation waits).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed bucket names.
         """
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="gcp")
         for entry in self.list_raw(run_id=run_id):
             gcs_name = entry.name
             if len(gcs_name) == 0:
                 continue
-            try:
-                entry.delete(force=True)
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, gcs_name),
+                func=lambda gcs_name=gcs_name, entry=entry: entry.delete(force=True))
+            if done:
                 deleted.append(gcs_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 
@@ -213,7 +219,9 @@ class BucketManager:
         out: List[ProvisionedResource] = []
         for entry in self.list_raw(run_id=run_id):
             labels = labels_of(resource=entry)
-            name = labels.get(RESOURCE_NAME_LABEL_KEY, "")
+            name = owner_resource_name(
+                description=getattr(entry, "description", None),
+                labels=labels)
             if len(name) == 0:
                 continue
             location = entry.location if entry.location is not None else ""

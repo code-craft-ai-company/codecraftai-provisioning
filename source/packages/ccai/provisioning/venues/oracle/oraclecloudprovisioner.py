@@ -39,9 +39,12 @@ from ccai.provisioning.model.cloud.validationresult import ValidationResult
 from ccai.provisioning.model.cloud.acceleratornotofferederror import (
     AcceleratorNotOfferedOnVenueError
 )
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
 
-from ccai.provisioning.venues.oracle.ocierrors import OciValidationError
+from ccai.provisioning.venues.oracle.ocierrors import (
+    OciDestroyIncompleteError, OciValidationError
+)
 from ccai.provisioning.venues.oracle.ociregionconfig import OciRegionConfig
 from ccai.provisioning.venues.oracle.ocisessionfactory import (
     OciSessionFactory
@@ -94,6 +97,14 @@ _UNSUPPORTED_FS_KINDS = frozenset({"WEKA", "VAST", "GPFS", "BEEGFS", "EFS",
 # Interconnect kinds OCI rejects — OCI exposes RDMA only via OCI_RDMA.
 _REJECTED_INTERCONNECTS = frozenset({"EFA", "INFINIBAND_HDR",
                                      "INFINIBAND_NDR", "INFINIBAND_XDR"})
+
+
+# OCI_RDMA groups are refused until restclient-oracle offers the Compute
+# Cluster API: the cluster-network route launched every member twice (pool
+# instances plus individual launches pointed at the cluster-network OCID).
+_RDMA_UNSUPPORTED_MESSAGE = (
+    "OCI_RDMA groups are not supported yet: they need OCI Compute Clusters, "
+    "which codecraftai-restclient-oracle does not offer.")
 
 
 def _all_tags_of(spec: OciSpec) -> List[Dict[str, str]]:
@@ -315,6 +326,11 @@ class OracleCloudProvisioner(CloudProvisioner):
 
         # Per-instance: interconnect + accelerator + RDMA-shape check.
         for instance in spec.instances:
+            if _rdma_group_key(instance=instance) is not None:
+                errors.append({
+                    "resource": instance.name,
+                    "error": _RDMA_UNSUPPORTED_MESSAGE,
+                })
             if instance.interconnect is not None:
                 if instance.interconnect.kind in _REJECTED_INTERCONNECTS:
                     errors.append({
@@ -579,6 +595,18 @@ class OracleCloudProvisioner(CloudProvisioner):
         vpn_records: List[Dict[str, Any]] = []
 
         spec = self._spec
+
+        # Refuse before anything is created (apply may run without
+        # validate).
+        rdma_instances = [inst.name for inst in spec.instances
+                          if _rdma_group_key(instance=inst) is not None]
+        if len(rdma_instances) > 0:
+            err_msg_lines = [_RDMA_UNSUPPORTED_MESSAGE]
+            err_msg_lines.append("INSTANCES: {}".format(
+                ", ".join(rdma_instances)))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise OciValidationError(err_msg)
+
         self._keypair_mgr.register(keypairs=spec.keypairs)
 
         # --- networking: VCN + IGW + route table ---
@@ -691,7 +719,9 @@ class OracleCloudProvisioner(CloudProvisioner):
             if subnet_res is None:
                 continue
             subnet_id = subnet_res.attributes.get("subnet_id", "")
-            image_id = self._image_resolver.resolve(image=inst.image)
+            image_id = self._image_resolver.resolve(
+                image=inst.image,
+                shape=self._compute_mgr.resolve_shape(instance=inst))
 
             authorized_keys = self._keypair_mgr.authorized_keys_for(
                 name=inst.keypair
@@ -702,13 +732,15 @@ class OracleCloudProvisioner(CloudProvisioner):
             if group_key is not None:
                 cluster_id = cluster_for_group.get(group_key, None)
 
-            authkey: Optional[str] = None
-            if inst.vpn_join is not None and self._vpn_control_plane is not None:
-                authkey = getattr(self._vpn_control_plane, "minted_authkey",
-                                  None)
-
             existed = self._compute_mgr.find(run_id=run_id,
                                              name=inst.name) is not None
+            # One single-use key per new VPN-joined instance (MYT-076); a
+            # vpn_join without a control plane raises ConfigurationError.
+            authkey: Optional[str] = None
+            if existed is not True:
+                authkey = mint_vpn_authkey(
+                    instance=inst, vpn_control_plane=self._vpn_control_plane,
+                    aspects=aspects)
             resource, info = self._compute_mgr.ensure(
                 desired=inst, run_id=run_id, subnet_id=subnet_id,
                 image_id=image_id, authorized_keys=authorized_keys,
@@ -790,6 +822,7 @@ class OracleCloudProvisioner(CloudProvisioner):
             :param aspects: ProvisioningAspects.
         """
         run_id = self._run_id(aspects=aspects)
+        failures: List[str] = []
 
         # 1. DNS records — undo upserts.
         if self._spec is not None:
@@ -799,12 +832,20 @@ class OracleCloudProvisioner(CloudProvisioner):
         # 2. Object Storage buckets.
         self._bucket_mgr.destroy(run_id=run_id, aspects=aspects)
 
-        # 3. Block Volumes.
-        self._volume_mgr.destroy(run_id=run_id, aspects=aspects)
-
-        # 4. Instances — capture vpn device ids first.
+        # 3. Instances — capture vpn device ids first, then wait until they
+        #    are TERMINATED: their volume attachments and VNICs hold the
+        #    volumes and subnets deleted below.
         terminated = self._compute_mgr.destroy(run_id=run_id,
-                                               aspects=aspects)
+                                               aspects=aspects,
+                                               failures=failures)
+        self._compute_mgr.wait_terminated(
+            instance_ids=[record["instance_id"] for record in terminated
+                          if record.get("terminate_requested", False)],
+            aspects=aspects)
+
+        # 4. Block Volumes.
+        self._volume_mgr.destroy(run_id=run_id, aspects=aspects,
+                                 failures=failures)
 
         # 5. VPN control-plane device cleanup.
         if self._vpn_control_plane is not None:
@@ -823,23 +864,39 @@ class OracleCloudProvisioner(CloudProvisioner):
                     vpn_control_plane=self._vpn_control_plane,
                     device_id=device_id, aspects=aspects)
 
-        # 6. RDMA cluster networks.
-        self._cluster_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 6. RDMA cluster networks (left by earlier releases).
+        self._cluster_mgr.destroy(run_id=run_id, aspects=aspects,
+                                  failures=failures)
 
-        # 7. Security Lists.
-        self._seclist_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 7. Subnets — before the security lists and route tables they
+        #    reference (OCI refuses to delete those while a subnet uses
+        #    them).
+        self._subnet_mgr.destroy(run_id=run_id, aspects=aspects,
+                                 failures=failures)
 
-        # 8. Subnets.
-        self._subnet_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 8. Security Lists.
+        self._seclist_mgr.destroy(run_id=run_id, aspects=aspects,
+                                  failures=failures)
 
         # 9. Route tables.
-        self._route_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._route_mgr.destroy(run_id=run_id, aspects=aspects,
+                                failures=failures)
 
         # 10. Internet Gateways.
-        self._igw_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._igw_mgr.destroy(run_id=run_id, aspects=aspects,
+                              failures=failures)
 
         # 11. VCNs.
-        self._vcn_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._vcn_mgr.destroy(run_id=run_id, aspects=aspects,
+                              failures=failures)
+
+        if len(failures) > 0:
+            err_msg_lines = ["The OCI destroy left resources behind."]
+            err_msg_lines.append("RUN: {}".format(run_id))
+            for entry in failures:
+                err_msg_lines.append(entry)
+            err_msg = os.linesep.join(err_msg_lines)
+            raise OciDestroyIncompleteError(err_msg)
 
         return
 

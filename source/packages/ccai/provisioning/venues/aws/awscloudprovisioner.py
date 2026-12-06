@@ -14,7 +14,7 @@ __credits__ = []
 import ipaddress
 import os
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 
 from ccai.credentials.awsaccesskeycredential import AwsAccessKeyCredential
 from ccai.provisioning.model.cloud.cloudacceleratorcatalog import (
@@ -38,6 +38,12 @@ from ccai.provisioning.model.cloud.acceleratornotofferederror import (
     AcceleratorNotOfferedOnVenueError
 )
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 
 from ccai.provisioning.venues.aws.awsboto3sessionfactory import (
     AwsBoto3SessionFactory
@@ -49,6 +55,7 @@ from ccai.provisioning.venues.aws.awstagging import (
     AWS_TAG_VALUE_MAX, AWS_TAG_KEY_MAX
 )
 from ccai.provisioning.venues.aws.resources.bucketmanager import (
+    bucket_name_error,
     BucketManager
 )
 from ccai.provisioning.venues.aws.resources.dnsmanager import DnsManager
@@ -84,6 +91,39 @@ _UNSUPPORTED_FS_KINDS = frozenset({"WEKA", "VAST", "GPFS", "BEEGFS",
 
 _REJECTED_INTERCONNECTS = frozenset({"INFINIBAND_HDR", "INFINIBAND_NDR",
                                      "INFINIBAND_XDR", "OCI_RDMA"})
+
+# The kinds inventory() enumerates (MYT-075): DNS records and attach-only
+# shared filesystems are not owned resources and are never listed.
+_INVENTORY_KINDS = frozenset({"network", "subnet", "sg", "keypair",
+                              "instance", "volume", "bucket"})
+
+# EC2 device names for data volumes (MYT-404): /dev/sdf .. /dev/sdp.
+_DATA_VOLUME_DEVICES = tuple("/dev/sd{}".format(letter)
+                             for letter in "fghijklmnop")
+
+
+def _volume_devices(*, spec: AwsSpec) -> Dict[str, str]:
+    """
+        Allocate one EC2 device name per attached volume, per instance, in
+        spec order (stable across re-applies).  The neutral ``mount`` is a
+        guest mount path and is never sent as the device (MYT-404).
+
+        :param spec: The AwsSpec.
+
+        :returns: Map of volume name to device name; volumes beyond the
+                  available device names are absent (validate rejects them).
+    """
+    used: Dict[str, int] = {}
+    out: Dict[str, str] = {}
+    for vol in spec.volumes:
+        if vol.attached_to is None or len(vol.attached_to) == 0:
+            continue
+        position = used.get(vol.attached_to, 0)
+        used[vol.attached_to] = position + 1
+        if position < len(_DATA_VOLUME_DEVICES):
+            out[vol.name] = _DATA_VOLUME_DEVICES[position]
+    rtnval = out
+    return rtnval
 
 
 def _all_tags_of(spec: AwsSpec) -> List[Dict[str, str]]:
@@ -208,6 +248,16 @@ class AwsCloudProvisioner(CloudProvisioner):
             :returns: True.
         """
         rtnval = True
+        return rtnval
+
+    @classmethod
+    def inventory_kinds(cls) -> Optional[FrozenSet[str]]:
+        """
+            The resource kinds :meth:`inventory` enumerates (MYT-075).
+
+            :returns: The kind set.
+        """
+        rtnval: Optional[FrozenSet[str]] = _INVENTORY_KINDS
         return rtnval
 
     # ------------------------------------------------------------------
@@ -356,6 +406,56 @@ class AwsCloudProvisioner(CloudProvisioner):
                         "error": ("EFA requested but instance family is "
                                   "not EFA-capable: {}.").format(resolved_type),
                     })
+
+        # Features this venue cannot honour (D42 P4): REACQUIRE without a
+        # reacquire hook (MYT-398), Twingate joins (MYT-076/588).
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name=self.VENUE_NAME))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name=self.VENUE_NAME))
+
+        # Data volumes: at most one device name per /dev/sdf../dev/sdp slot
+        # on an instance (MYT-404).
+        devices = _volume_devices(spec=spec)
+        instance_names = {inst.name for inst in spec.instances}
+        for vol in spec.volumes:
+            if vol.attached_to is None or len(vol.attached_to) == 0:
+                continue
+            if vol.attached_to not in instance_names:
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("Volume references unknown instance: "
+                              "{}.").format(vol.attached_to),
+                })
+            elif vol.name not in devices:
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("More than {} volumes attached to instance "
+                              "{}.").format(len(_DATA_VOLUME_DEVICES),
+                                            vol.attached_to),
+                })
+
+        # Buckets: the composed name must be a valid S3 name (MYT-402) and
+        # versioning must be settable.
+        run_id = self._aspect_attr(aspects=aspects, name="runid",
+                                   default=None)
+        for bucket in spec.buckets:
+            if run_id is not None and len(run_id) > 0:
+                name_error = bucket_name_error(run_id=run_id,
+                                               name=bucket.name)
+                if name_error is not None:
+                    errors.append({"resource": bucket.name,
+                                   "error": name_error})
+            if bucket.versioning is True and \
+                    not self._bucket_mgr.supports_versioning():
+                errors.append({
+                    "resource": bucket.name,
+                    "error": ("S3 bucket versioning is not supported by "
+                              "the installed restclient-aws "
+                              "(PutBucketVersioning); set versioning=False "
+                              "or upgrade."),
+                })
 
         # Tag value length check on every declared resource.
         for entry in _all_tags_of(spec=spec):
@@ -685,6 +785,7 @@ class AwsCloudProvisioner(CloudProvisioner):
                 created.append(resource)
 
         sg_state: Dict[str, ProvisionedResource] = {}
+        new_sgs: List[Any] = []
         for sg in spec.security_groups:
             parent = network_state.get(sg.network, None)
             if parent is None:
@@ -705,6 +806,16 @@ class AwsCloudProvisioner(CloudProvisioner):
                 skipped.append(sg.name)
             else:
                 created.append(resource)
+                new_sgs.append(sg)
+
+        # MYT-276: rules naming another group are authorized once every
+        # group exists, as UserIdGroupPairs.
+        group_ids = {name: res.attributes.get("sg_id", "")
+                     for name, res in sg_state.items()}
+        for sg in new_sgs:
+            self._sg_mgr.authorize_group_references(
+                desired=sg, sg_id=group_ids.get(sg.name, ""),
+                group_ids=group_ids, aspects=aspects)
 
         kp_state: Dict[str, ProvisionedResource] = {}
         for kp in spec.keypairs:
@@ -721,7 +832,8 @@ class AwsCloudProvisioner(CloudProvisioner):
 
         # --- compute ---
         instance_state: Dict[str, ProvisionedResource] = {}
-        for inst in spec.instances:
+        instance_zone: Dict[str, str] = {}
+        for index, inst in enumerate(spec.instances):
             subnet_res = subnet_state.get(inst.subnet, None)
             if subnet_res is None:
                 errors.append({
@@ -746,18 +858,24 @@ class AwsCloudProvisioner(CloudProvisioner):
                     keypair_aws_name = kp_res.attributes.get("aws_key_name",
                                                              None)
 
-            authkey: Optional[str] = None
-            if inst.vpn_join is not None and self._vpn_control_plane is not None:
-                authkey = getattr(self._vpn_control_plane, "minted_authkey",
-                                  None)
-
             existed = self._instance_mgr.find(run_id=run_id, name=inst.name) is not None
+
+            # MYT-076: one single-use key per new VPN-joined instance from
+            # IVPNControlPlane.mint_authkey; raises when none can be had.
+            authkey: Optional[str] = None
+            if not existed:
+                authkey = mint_vpn_authkey(
+                    instance=inst, vpn_control_plane=self._vpn_control_plane,
+                    aspects=aspects)
+
             resource, info = self._instance_mgr.ensure(
                 desired=inst, run_id=run_id, subnet_id=subnet_id,
                 sg_ids=sg_ids, keypair_aws_name=keypair_aws_name,
                 default_tags=default_tags, authkey=authkey, aspects=aspects,
+                index=index,
             )
             instance_state[inst.name] = resource
+            instance_zone[inst.name] = subnet_res.attributes.get("zone", "")
 
             if existed:
                 skipped.append(inst.name)
@@ -772,29 +890,46 @@ class AwsCloudProvisioner(CloudProvisioner):
                     })
 
         # Volumes.
+        devices = _volume_devices(spec=spec)
         for vol in spec.volumes:
             attach_id: Optional[str] = None
+            # MYT-404: a volume attaches only within its AZ, so it is created
+            # in the target instance's subnet zone.
+            zone = self._region_config.availability_zone
             if vol.attached_to is not None:
                 target = instance_state.get(vol.attached_to, None)
-                if target is not None:
-                    attach_id = target.attributes.get("instance_id", "")
+                if target is None:
+                    errors.append({
+                        "resource": vol.name,
+                        "error": ("Volume references unresolved instance "
+                                  "{!r}; not created.").format(
+                                      vol.attached_to),
+                    })
+                    continue
+                attach_id = target.attributes.get("instance_id", "")
+                target_zone = instance_zone.get(vol.attached_to, "")
+                if len(target_zone) > 0:
+                    zone = target_zone
 
             existed = self._volume_mgr.find(run_id=run_id, name=vol.name) is not None
             resource = self._volume_mgr.ensure(
                 desired=vol, run_id=run_id,
-                availability_zone=self._region_config.availability_zone,
+                availability_zone=zone,
                 default_tags=default_tags,
                 attach_instance_id=attach_id, aspects=aspects,
+                device=devices.get(vol.name, None),
+                wait_for_instance=self._instance_mgr.wait_running,
             )
             if existed:
                 skipped.append(vol.name)
             else:
                 created.append(resource)
 
-        # Shared filesystems (attach-only).
+        # Shared filesystems (attach-only).  Nothing is created, so the
+        # attach is reported as an update (MYT-075).
         for sfs in spec.shared_filesystems:
             resource = self._fsx_mgr.attach(desired=sfs, aspects=aspects)
-            created.append(resource)
+            updated.append(resource)
 
         # --- dns + storage ---
         for bucket in spec.buckets:
@@ -808,11 +943,13 @@ class AwsCloudProvisioner(CloudProvisioner):
             else:
                 created.append(resource)
 
+        # Route53 UPSERT is idempotent and not enumerated by inventory, so
+        # it is reported as an update (MYT-075).
         for record in spec.dns_records:
             resource = self._dns_mgr.ensure(
                 desired=record, run_id=run_id, aspects=aspects,
             )
-            created.append(resource)
+            updated.append(resource)
 
         self._last_vpn_records = vpn_records
 
@@ -826,58 +963,67 @@ class AwsCloudProvisioner(CloudProvisioner):
 
     def _destroy_impl(self, *, aspects: Any) -> None:
         """
-            Destroy every owned resource in reverse dependency order.
+            Destroy every owned resource in dependency order (MYT-157):
+            instances are terminated first and waited on, then the resources
+            that depended on them.  Every step is attempted; failures are
+            collected and raised together at the end (D42 P3).
 
             :param aspects: ProvisioningAspects.
+
+            :raises: ProvisioningDestroyError when any step failed.
         """
         run_id = self._run_id(aspects=aspects)
+        sweep = DestroySweep(venue_name=self._venue.name)
 
         # 1. DNS records — undo upserts.
         if self._spec is not None:
             for record in self._spec.dns_records:
-                self._dns_mgr.destroy_record(desired=record, aspects=aspects)
+                sweep.run(step="dns record {}".format(record.name),
+                          func=lambda record=record: self._dns_mgr.destroy_record(
+                              desired=record, aspects=aspects))
 
-        # 2. Buckets.
-        self._bucket_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 2. Instances — terminate and wait; capture vpn device ids.
+        terminated = self._instance_mgr.destroy(run_id=run_id, aspects=aspects,
+                                                sweep=sweep)
 
-        # 3. Volumes (detached + deleted).
-        self._volume_mgr.destroy(run_id=run_id, aspects=aspects)
-
-        # 4. Instances — capture vpn device ids first.
-        terminated = self._instance_mgr.destroy(run_id=run_id, aspects=aspects)
-
-        # 5. VPN control-plane device cleanup.
+        # 3. VPN control-plane device cleanup.
         if self._vpn_control_plane is not None:
-            for record in self._last_vpn_records:
+            device_ids: List[str] = []
+            for record in list(self._last_vpn_records) + list(terminated):
                 device_id = record.get("vpn_device_id", None)
                 if device_id is None or len(str(device_id)) == 0:
                     continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
-            for record in terminated:
-                device_id = record.get("vpn_device_id", None)
-                if device_id is None or len(str(device_id)) == 0:
-                    continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
+                if device_id not in device_ids:
+                    device_ids.append(device_id)
+            for device_id in device_ids:
+                sweep.run(step="vpn device {}".format(device_id),
+                          func=lambda device_id=device_id: delete_vpn_device(
+                              vpn_control_plane=self._vpn_control_plane,
+                              device_id=device_id, aspects=aspects))
+
+        # 4. Volumes (detached once their instance is gone, then deleted).
+        self._volume_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
+
+        # 5. Buckets.
+        self._bucket_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
 
         # 6. Placement groups.
-        self._placement_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._placement_mgr.destroy(run_id=run_id, aspects=aspects,
+                                    sweep=sweep)
 
         # 7. KeyPairs.
-        self._keypair_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._keypair_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
 
         # 8. Security groups.
-        self._sg_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._sg_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
 
         # 9. Subnets + route tables.
-        self._subnet_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._subnet_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
 
         # 10. VPCs + IGWs.
-        self._network_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._network_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
 
+        sweep.raise_if_failed()
         return
 
     # ------------------------------------------------------------------
@@ -941,16 +1087,14 @@ class AwsCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (D42 P6: the engine
+            always seeds it; there is no venue-name fallback, MYT-589).
 
             :param aspects: ProvisioningAspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects carry no run id.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "aws-{}".format(self._venue.name)
+        rtnval = require_runid(aspects=aspects, venue_name=self.VENUE_NAME)
         return rtnval

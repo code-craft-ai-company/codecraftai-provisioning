@@ -38,6 +38,11 @@ from ccai.provisioning.venues.nutanix.ntxcategorytranslator import (
 from ccai.tests.provisioning.venues.nutanix._mockclient import MockNutanixClient
 from ccai.tests.provisioning.venues.nutanix._specfactory import basic_spec, make_config
 
+from ccai.provisioning.venues.nutanix.ntxnaming import resource_name_for
+
+# The VM name apply gives instance "node" (run-scoped since D42 P1).
+_NODE_VM_NAME = resource_name_for(spec_name="node", run_id="propsrun01")
+
 
 def _venue() -> CloudVenue:
     """
@@ -118,7 +123,7 @@ def test_category_value_round_trip_identity(tag_pairs):
     provisioner.apply(aspects=_aspects())
 
     translator = NtxCategoryTranslator(client=client)
-    vm = client.vms_state["node-propsrun"]
+    vm = client.vms_state[_NODE_VM_NAME]
     recovered = translator.read(vm=vm)
 
     assert recovered == tag_pairs

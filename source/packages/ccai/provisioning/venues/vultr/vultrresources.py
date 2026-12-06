@@ -11,7 +11,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ccai.provisioning.venues.vultr.vultrclient import VultrClient
 from ccai.provisioning.venues.vultr.vultrtagtranslator import (
@@ -157,3 +157,36 @@ def neutral_tags_of(*, entry: Dict[str, Any]) -> Dict[str, str]:
     """
     rtnval = VultrTagTranslator.from_vultr(strings=_tag_strings_of(entry=entry))
     return rtnval
+
+
+# VPC endpoints (D42, MYT-170).  New VPCs go through VPC 1.0 ``/vpcs``;
+# VPCs a run created through VPC 2.0 ``/vpc2`` in earlier releases are still
+# listed so existing runs keep working (D42 P1).
+VPC_PATH: str = "/vpcs"
+LEGACY_VPC_PATH: str = "/vpc2"
+VPC_ENDPOINTS: Tuple[str, ...] = (VPC_PATH, LEGACY_VPC_PATH)
+
+
+def find_named_vpc(*, client: VultrClient, run_id: str, name: str
+                   ) -> Tuple[Optional[Dict[str, Any]], Optional[str]]:
+    """
+        Find the run's VPC for a network: on ``/vpcs`` first, then on the
+        legacy ``/vpc2``.  Ownership is the run's owner markers (a stored
+        ``tags`` list or the description), never the bare name.
+
+        :param client: A VultrClient.
+        :param run_id: The provisioning run identifier.
+        :param name: The neutral network name.
+
+        :returns: ``(entry, endpoint path)``, or ``(None, None)``.
+    """
+    for path in VPC_ENDPOINTS:
+        entry = find_named(client=client, path=path, collection_key="vpcs",
+                           run_id=run_id, name=name)
+        if entry is not None:
+            rtnval: Tuple[Optional[Dict[str, Any]], Optional[str]] = (
+                entry, path)
+            return rtnval
+    rtnval = (None, None)
+    return rtnval
+

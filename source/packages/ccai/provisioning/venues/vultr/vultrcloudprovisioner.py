@@ -26,10 +26,11 @@ from ccai.provisioning.model.cloud.provisioningresult import (
     ProvisioningResult
 )
 from ccai.provisioning.model.cloud.validationresult import ValidationResult
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
 
 from ccai.provisioning.venues.vultr.vultrapplystages import (
-    VultrApplyStages
+    VultrApplyStages, resolve_instance_region
 )
 from ccai.provisioning.venues.vultr.vultrclient import VultrClient
 from ccai.provisioning.venues.vultr.vultrdestroystages import (
@@ -105,7 +106,8 @@ class VultrCloudProvisioner(CloudProvisioner):
             client=self._client
         )
         self._apply_stages: VultrApplyStages = VultrApplyStages(
-            client=self._client, resolver=self._resolver
+            client=self._client, resolver=self._resolver,
+            default_region=getattr(venue, "region", None)
         )
         self._destroy_stages: VultrDestroyStages = VultrDestroyStages(
             client=self._client
@@ -176,7 +178,13 @@ class VultrCloudProvisioner(CloudProvisioner):
                               "supported.").format(sfs.kind),
                 })
 
+        default_region = getattr(self._venue, "region", None)
         for instance in spec.instances:
+            _, region_error = resolve_instance_region(
+                instance=instance, spec=spec, default_region=default_region)
+            if region_error is not None:
+                errors.append({"resource": instance.name,
+                               "error": region_error})
             if instance.interconnect is not None:
                 kind = instance.interconnect.kind
                 if kind != "NONE":
@@ -268,16 +276,11 @@ class VultrCloudProvisioner(CloudProvisioner):
         created.extend(stage1["created"])
         skipped.extend(stage1["skipped"])
 
-        authkey = ""
-        if self._vpn_control_plane is not None:
-            authkey = getattr(self._vpn_control_plane, "minted_authkey", "")
-            if authkey is None:
-                authkey = ""
-
         stage2 = self._apply_stages.apply_instances_and_blocks(
             spec=self._spec, run_id=run_id, default_tags=self._default_tags,
             networks=stage1["networks"], firewalls=stage1["firewalls"],
-            keypairs=stage1["keypairs"], authkey=authkey,
+            keypairs=stage1["keypairs"],
+            vpn_control_plane=self._vpn_control_plane, aspects=aspects,
         )
         created.extend(stage2["created"])
         skipped.extend(stage2["skipped"])
@@ -304,13 +307,19 @@ class VultrCloudProvisioner(CloudProvisioner):
             :param aspects: Aspects controlling destroy behaviour.
         """
         run_id = self._run_id(aspects=aspects)
+        sweep = DestroySweep(venue_name="vultr")
         terminated = self._destroy_stages.destroy(spec=self._spec,
-                                                  run_id=run_id)
+                                                  run_id=run_id,
+                                                  aspects=aspects,
+                                                  sweep=sweep)
 
         if self._vpn_control_plane is not None:
-            self._cleanup_vpn_devices(records=self._last_vpn_records,
-                                      aspects=aspects)
-            self._cleanup_vpn_devices(records=terminated, aspects=aspects)
+            for record in list(self._last_vpn_records) + list(terminated):
+                sweep.run(step="deregister VPN device {}".format(
+                              record.get("vpn_device_id", None)),
+                          func=lambda r=record: self._cleanup_vpn_devices(
+                              records=[r], aspects=aspects))
+        sweep.raise_if_failed()
         return
 
     def _cleanup_vpn_devices(self, *, records: List[Dict[str, Any]],

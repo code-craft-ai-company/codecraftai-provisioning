@@ -33,6 +33,7 @@ from ccai.provisioning.venues.digitalocean.doidempotency import (
 from ccai.provisioning.venues.digitalocean.dopagination import (
     collect_all_pages
 )
+from ccai.provisioning.venues.destroysweep import DestroySweep
 
 class NetworkManager:
     """
@@ -173,15 +174,21 @@ class NetworkManager:
         )
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned VPC for the run.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param sweep: Optional DestroySweep collecting failures (D42 P3);
+                without one, failures raise after every VPC was tried.
 
             :returns: List of destroyed VPC ids.
         """
+        own_sweep = sweep is None
+        if sweep is None:
+            sweep = DestroySweep(venue_name="digitalocean")
         deleted: List[str] = []
         for vpc in self._all_vpcs():
             tags = self._decode_description(
@@ -191,13 +198,15 @@ class NetworkManager:
             if not belongs_to_run(do_tags=do_tags, run_id=run_id):
                 continue
             vpc_id = vpc.get("id", "")
-            try:
-                self._client.vpcs.delete(vpc_id=vpc_id)
-                deleted.append(str(vpc_id))
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+
+            def _delete(target: Any = vpc_id) -> None:
+                self._client.vpcs.delete(vpc_id=target)
+                deleted.append(str(target))
+                return
+
+            sweep.run(step="vpc {}".format(vpc_id), func=_delete)
+        if own_sweep is True:
+            sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

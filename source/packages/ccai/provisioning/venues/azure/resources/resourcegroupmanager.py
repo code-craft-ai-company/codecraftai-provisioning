@@ -13,6 +13,7 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.azure.azuretask import resolve_poller
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -152,11 +153,13 @@ class ResourceGroupManager:
             rtnval = False
             return rtnval
 
-        try:
-            client.resource_groups.begin_delete(resource_group_name=name)
-        except Exception:
-            rtnval = False
-            return rtnval
+        # A failed delete is surfaced (D42 P3), and the poller is resolved
+        # so destroy does not report a group that is still there.
+        resolve_poller(
+            poller=client.resource_groups.begin_delete(
+                resource_group_name=name),
+            aspects=aspects,
+            description="delete resource group {}".format(name))
 
         rtnval = True
         return rtnval

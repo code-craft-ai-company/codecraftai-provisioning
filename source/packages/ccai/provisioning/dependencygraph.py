@@ -157,6 +157,24 @@ class DependencyGraph:
         return rtnval
 
 
+def _entry_field(entry: Any, key: str, default: Any = None) -> Any:
+    """
+        Read a field from a spec entry that is either a dict or a typed
+        model object (CloudInstance, CloudVolume, ...), MYT-766.
+
+        :param entry: The spec entry.
+        :param key: Field name.
+        :param default: Value when the field is absent.
+
+        :returns: The field value or ``default``.
+    """
+    if isinstance(entry, dict):
+        rtnval = entry.get(key, default)
+        return rtnval
+    rtnval = getattr(entry, key, default)
+    return rtnval
+
+
 def build_dependency_graph(*, spec: Dict[str, Any]
                            ) -> DependencyGraph:
     """
@@ -188,63 +206,63 @@ def build_dependency_graph(*, spec: Dict[str, Any]
     graph = DependencyGraph()
 
     for entry in spec.get("networks", []):
-        graph.add_node(kind="network", name=entry["name"])
+        graph.add_node(kind="network", name=_entry_field(entry, "name"))
 
     for entry in spec.get("subnets", []):
-        graph.add_node(kind="subnet", name=entry["name"])
-        parent = entry.get("network", None)
+        graph.add_node(kind="subnet", name=_entry_field(entry, "name"))
+        parent = _entry_field(entry, "network")
         if parent is not None:
-            graph.add_edge(consumer=("subnet", entry["name"]),
+            graph.add_edge(consumer=("subnet", _entry_field(entry, "name")),
                            producer=("network", parent))
 
     for entry in spec.get("security_groups", []):
-        graph.add_node(kind="sg", name=entry["name"])
-        parent = entry.get("network", None)
+        graph.add_node(kind="sg", name=_entry_field(entry, "name"))
+        parent = _entry_field(entry, "network")
         if parent is not None:
-            graph.add_edge(consumer=("sg", entry["name"]),
+            graph.add_edge(consumer=("sg", _entry_field(entry, "name")),
                            producer=("network", parent))
 
     for entry in spec.get("keypairs", []):
-        graph.add_node(kind="keypair", name=entry["name"])
+        graph.add_node(kind="keypair", name=_entry_field(entry, "name"))
 
     for entry in spec.get("instances", []):
-        graph.add_node(kind="instance", name=entry["name"])
-        subnet_ref = entry.get("subnet", None)
+        graph.add_node(kind="instance", name=_entry_field(entry, "name"))
+        subnet_ref = _entry_field(entry, "subnet")
         if subnet_ref is not None:
-            graph.add_edge(consumer=("instance", entry["name"]),
+            graph.add_edge(consumer=("instance", _entry_field(entry, "name")),
                            producer=("subnet", subnet_ref))
-        for sg_ref in entry.get("security_groups", []) or []:
-            graph.add_edge(consumer=("instance", entry["name"]),
+        for sg_ref in _entry_field(entry, "security_groups", []) or []:
+            graph.add_edge(consumer=("instance", _entry_field(entry, "name")),
                            producer=("sg", sg_ref))
-        keypair_ref = entry.get("keypair", None)
+        keypair_ref = _entry_field(entry, "keypair")
         if keypair_ref is not None:
-            graph.add_edge(consumer=("instance", entry["name"]),
+            graph.add_edge(consumer=("instance", _entry_field(entry, "name")),
                            producer=("keypair", keypair_ref))
 
     for entry in spec.get("shared_filesystems", []):
-        graph.add_node(kind="shared_filesystem", name=entry["name"])
+        graph.add_node(kind="shared_filesystem", name=_entry_field(entry, "name"))
 
     for entry in spec.get("volumes", []):
-        graph.add_node(kind="volume", name=entry["name"])
-        attached = entry.get("attached_to", None)
+        graph.add_node(kind="volume", name=_entry_field(entry, "name"))
+        attached = _entry_field(entry, "attached_to")
         if attached is not None:
-            graph.add_edge(consumer=("volume", entry["name"]),
+            graph.add_edge(consumer=("volume", _entry_field(entry, "name")),
                            producer=("instance", attached))
 
     for entry in spec.get("buckets", []):
-        graph.add_node(kind="bucket", name=entry["name"])
+        graph.add_node(kind="bucket", name=_entry_field(entry, "name"))
 
     for entry in spec.get("load_balancers", []):
-        graph.add_node(kind="lb", name=entry["name"])
-        for tgt in entry.get("target_instance_names", []) or []:
-            graph.add_edge(consumer=("lb", entry["name"]),
+        graph.add_node(kind="lb", name=_entry_field(entry, "name"))
+        for tgt in _entry_field(entry, "target_instance_names", []) or []:
+            graph.add_edge(consumer=("lb", _entry_field(entry, "name")),
                            producer=("instance", tgt))
 
     for entry in spec.get("dns_records", []):
-        graph.add_node(kind="dns", name=entry["name"])
-        ref = entry.get("instance_ref", None)
+        graph.add_node(kind="dns", name=_entry_field(entry, "name"))
+        ref = _entry_field(entry, "instance_ref")
         if ref is not None:
-            graph.add_edge(consumer=("dns", entry["name"]),
+            graph.add_edge(consumer=("dns", _entry_field(entry, "name")),
                            producer=("instance", ref))
 
     rtnval = graph

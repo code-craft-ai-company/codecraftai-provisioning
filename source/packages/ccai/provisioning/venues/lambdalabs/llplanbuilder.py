@@ -19,7 +19,10 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
     PlannedActionIntent
 )
 from ccai.provisioning.model.cloud.provisioningplan import ProvisioningPlan
-from ccai.provisioning.venues.lambdalabs.llnaming import instance_name_for
+from ccai.provisioning.venues.lambdalabs.llownership import (
+    match_run_records
+)
+from ccai.provisioning.venues.lambdalabs.llsidecartag import LlSidecarTag
 from ccai.provisioning.venues.lambdalabs.llresolver import LlResolver
 from ccai.provisioning.venues.lambdalabs.lambdalabsspec import (
     LambdalabsSpec
@@ -37,15 +40,19 @@ class LlPlanBuilder:
         instance-type update).
     """
 
-    def __init__(self, *, client: Any, resolver: LlResolver) -> None:
+    def __init__(self, *, client: Any, resolver: LlResolver,
+                 output_root: str = ".output") -> None:
         """
             Construct an LlPlanBuilder.
 
             :param client: The Lambda Labs interop client.
             :param resolver: The :class:`LlResolver`.
+            :param output_root: The output root holding the run's sidecar
+                tag store (legacy-name ownership records).
         """
         self._client = client
         self._resolver = resolver
+        self._output_root = output_root
         return
 
     def plan(self, *, spec: LambdalabsSpec, run_id: str,
@@ -80,14 +87,16 @@ class LlPlanBuilder:
                                          resource_name=keypair.name))
 
         live_instances = self._client.list_instances(aspects=aspects)
-        live_by_name: Dict[str, Any] = {}
-        for instance in live_instances:
-            live_by_name[instance.name] = instance
+        recorded_ids = set(LlSidecarTag(
+            runid=run_id, output_root=self._output_root).all_instance_ids())
+        live_by_spec_name: Dict[str, Any] = {}
+        for match in match_run_records(spec=spec, run_id=run_id,
+                                       records=live_instances,
+                                       recorded_ids=recorded_ids):
+            live_by_spec_name.setdefault(match.spec_name, match.record)
 
         for inst in spec.instances:
-            venue_name = instance_name_for(spec_name=inst.name,
-                                           run_id=run_id)
-            existing = live_by_name.get(venue_name, None)
+            existing = live_by_spec_name.get(inst.name, None)
             resolution = self._resolver.resolve_instance_type(instance=inst)
 
             if resolution is not None and resolution.is_cluster:

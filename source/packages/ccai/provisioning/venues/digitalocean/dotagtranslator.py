@@ -12,9 +12,12 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import hashlib
 import os
+import re
 
 from typing import Dict, List, Optional
+
 
 from ccai.provisioning.venues.digitalocean.doerrors import (
     DoValidationError
@@ -29,6 +32,28 @@ RESOURCE_KIND_TAG_KEY = "ccai:resource-kind"
 
 # DigitalOcean caps a tag string at 255 characters.
 DO_TAG_MAX = 255
+
+# DigitalOcean tag names allow letters, numbers, colons, dashes and
+# underscores only (OpenAPI Tags model: ^[a-zA-Z0-9_\-\:]+$).  The
+# ``key=value`` codec below (to_do / from_do) is kept for free-text fields
+# such as a VPC description; tags sent to DigitalOcean use the wire codec
+# (encode_wire / decode_wire, MYT-161, D42).
+DO_TAG_PATTERN = re.compile(r"^[a-zA-Z0-9_\-:]+$")
+
+#: Wire tag marking a resource as created by codecraftai-provisioning.
+WIRE_MANAGED_TAG = "ccai-managed"
+#: Wire tag prefix carrying the (sanitised) run id.
+WIRE_OWNER_PREFIX = "ccai-owner-"
+#: Wire tag prefix carrying the (sanitised) neutral resource name.
+WIRE_NAME_PREFIX = "ccai-name:"
+#: Wire tag prefix carrying the neutral resource kind.
+WIRE_KIND_PREFIX = "ccai-kind:"
+
+_WIRE_TOKEN_UNSAFE = re.compile(r"[^a-zA-Z0-9_\-]")
+_WIRE_USER_KEY = re.compile(r"^[a-zA-Z0-9_\-:]+$")
+_WIRE_USER_VALUE = re.compile(r"^[a-zA-Z0-9_\-]*$")
+_WIRE_HASH_LENGTH = 8
+
 
 
 def _escape(*, value: str) -> str:
@@ -204,4 +229,161 @@ def base_resource_tags(*, run_id: str, resource_name: str,
             combined[key] = value
 
     rtnval = combined
+    return rtnval
+
+
+def _wire_token(*, value: str, max_length: int) -> str:
+    """
+        Sanitise a string into the DigitalOcean tag charset.
+
+        Characters outside ``[a-zA-Z0-9_-]`` become ``-``; when anything
+        was replaced or the result is truncated a short hash of the full
+        value is appended so distinct values never share a token.
+
+        :param value: The raw value (a run id or resource name).
+        :param max_length: The maximum token length.
+
+        :returns: The sanitised token.
+    """
+    sanitised = _WIRE_TOKEN_UNSAFE.sub("-", value)
+    if sanitised == value and len(sanitised) <= max_length \
+            and len(sanitised) > 0:
+        rtnval = sanitised
+        return rtnval
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    digest = digest[:_WIRE_HASH_LENGTH]
+    head = sanitised[:max_length - _WIRE_HASH_LENGTH - 1]
+    rtnval = "{}-{}".format(head, digest) if len(head) > 0 else digest
+    return rtnval
+
+
+def owner_tag(*, run_id: str) -> str:
+    """
+        Return the wire ownership tag for a run:
+        ``ccai-owner-<sanitised run id>`` (D42, MYT-161).
+
+        :param run_id: The provisioning run identifier.
+
+        :returns: The tag string (legal DigitalOcean charset).
+    """
+    rtnval = WIRE_OWNER_PREFIX + _wire_token(
+        value=run_id, max_length=DO_TAG_MAX - len(WIRE_OWNER_PREFIX))
+    return rtnval
+
+
+def name_tag(*, resource_name: str) -> str:
+    """
+        Return the wire tag carrying a neutral resource name.
+
+        :param resource_name: The neutral resource name.
+
+        :returns: The tag string (legal DigitalOcean charset).
+    """
+    rtnval = WIRE_NAME_PREFIX + _wire_token(
+        value=resource_name, max_length=DO_TAG_MAX - len(WIRE_NAME_PREFIX))
+    return rtnval
+
+
+def user_tag_error(*, key: str, value: str) -> Optional[str]:
+    """
+        Explain why a user / default tag cannot be sent to DigitalOcean.
+
+        A user tag is sent as ``key:value``; the key may use letters,
+        digits, ``_``, ``-`` and ``:``, the value letters, digits, ``_`` and
+        ``-``.  Tags are never rewritten silently (D42, MYT-161).
+
+        :param key: The tag key.
+        :param value: The tag value.
+
+        :returns: The problem text, or None when the tag is legal.
+    """
+    rtnval: Optional[str] = None
+    if not isinstance(key, str) or not isinstance(value, str):
+        rtnval = "tag key and value must be strings"
+    elif _WIRE_USER_KEY.match(key) is None:
+        rtnval = ("tag key {!r} uses characters DigitalOcean does not allow "
+                  "(letters, digits, '_', '-', ':')").format(key)
+    elif _WIRE_USER_VALUE.match(value) is None:
+        rtnval = ("tag value {!r} for key {!r} uses characters DigitalOcean "
+                  "does not allow (letters, digits, '_', '-')").format(
+                      value, key)
+    elif len(key) + 1 + len(value) > DO_TAG_MAX:
+        rtnval = "tag {!r} exceeds {} characters".format(key, DO_TAG_MAX)
+    elif key.startswith("ccai-"):
+        rtnval = "tag key {!r} uses the reserved 'ccai-' prefix".format(key)
+    return rtnval
+
+
+def encode_wire(*, neutral_tags: Optional[Dict[str, str]]) -> List[str]:
+    """
+        Encode a neutral tag dict (as built by :func:`base_resource_tags`)
+        into DigitalOcean wire tags that use only legal characters.
+
+        The venue keys become ``ccai-managed``, ``ccai-owner-<run>``,
+        ``ccai-name:<name>`` and ``ccai-kind:<kind>``; every other pair
+        becomes ``key:value``.
+
+        :param neutral_tags: Flat ``{key: value}`` dict.
+
+        :returns: A sorted list of wire tag strings.
+
+        :raises: DoValidationError for a user tag outside the charset.
+    """
+    out: List[str] = []
+    for key, value in (neutral_tags or {}).items():
+        if key == OWNER_TAG_KEY:
+            if value == OWNER_TAG_VALUE:
+                out.append(WIRE_MANAGED_TAG)
+            continue
+        if key == RUN_ID_TAG_KEY:
+            out.append(owner_tag(run_id=value))
+            continue
+        if key == RESOURCE_NAME_TAG_KEY:
+            out.append(name_tag(resource_name=value))
+            continue
+        if key == RESOURCE_KIND_TAG_KEY:
+            out.append(WIRE_KIND_PREFIX + _wire_token(
+                value=value, max_length=DO_TAG_MAX - len(WIRE_KIND_PREFIX)))
+            continue
+        problem = user_tag_error(key=key, value=value)
+        if problem is not None:
+            err_msg_lines = ["A tag cannot be sent to DigitalOcean."]
+            err_msg_lines.append("PROBLEM: {}".format(problem))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise DoValidationError(err_msg)
+        out.append("{}:{}".format(key, value))
+    out.sort()
+    rtnval = out
+    return rtnval
+
+
+def decode_wire(*, do_tags: Optional[List[str]]) -> Dict[str, str]:
+    """
+        Decode DigitalOcean wire tags back into a neutral flat dict.
+
+        Tags written by releases before the wire codec (``key=value``) are
+        decoded too (D42 P1).  The run id and name come back as their wire
+        tokens (identical to the originals for charset-legal values).
+
+        :param do_tags: The DigitalOcean tag list.
+
+        :returns: A neutral flat ``{key: value}`` dict.
+    """
+    legacy = [tag for tag in (do_tags or []) if "=" in tag]
+    out: Dict[str, str] = from_do(do_tags=legacy)
+    for tag in (do_tags or []):
+        if "=" in tag:
+            continue
+        if tag == WIRE_MANAGED_TAG:
+            out[OWNER_TAG_KEY] = OWNER_TAG_VALUE
+        elif tag.startswith(WIRE_OWNER_PREFIX):
+            out[RUN_ID_TAG_KEY] = tag[len(WIRE_OWNER_PREFIX):]
+        elif tag.startswith(WIRE_NAME_PREFIX):
+            out[RESOURCE_NAME_TAG_KEY] = tag[len(WIRE_NAME_PREFIX):]
+        elif tag.startswith(WIRE_KIND_PREFIX):
+            out[RESOURCE_KIND_TAG_KEY] = tag[len(WIRE_KIND_PREFIX):]
+        elif ":" in tag:
+            key, _, value = tag.rpartition(":")
+            out[key] = value
+    rtnval = out
     return rtnval

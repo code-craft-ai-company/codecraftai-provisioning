@@ -47,6 +47,8 @@ class FakeVultrApi:
             Construct an empty FakeVultrApi.
         """
         self.vpcs: List[Dict[str, Any]] = []
+        # VPCs created through VPC 2.0 (/vpc2) by earlier releases.
+        self.legacy_vpcs: List[Dict[str, Any]] = []
         self.firewall_groups: List[Dict[str, Any]] = []
         self.firewall_rules: Dict[str, List[Dict[str, Any]]] = {}
         self.ssh_keys: List[Dict[str, Any]] = []
@@ -102,8 +104,10 @@ class FakeVultrApi:
             return {"os": list(_OS_CATALOG), "meta": {}}
         if path == "/regions":
             return {"regions": list(_REGION_CATALOG), "meta": {}}
-        if path == "/vpc2":
+        if path == "/vpcs":
             return {"vpcs": list(self.vpcs), "meta": {}}
+        if path == "/vpc2":
+            return {"vpcs": list(self.legacy_vpcs), "meta": {}}
         if path == "/firewalls":
             return {"firewall_groups": list(self.firewall_groups),
                     "meta": {}}
@@ -140,14 +144,15 @@ class FakeVultrApi:
         body = json.loads(request.body) if request.body else {}
         context.status_code = 201
 
-        if path == "/vpc2":
+        if path == "/vpcs":
+            # A Vultr VPC stores no tags (govultr VPC: id, region,
+            # description, v4_subnet, v4_subnet_mask).
             entry = {
                 "id": self._next_id(prefix="vpc"),
                 "region": body.get("region", ""),
                 "description": body.get("description", ""),
                 "v4_subnet": body.get("v4_subnet", ""),
                 "v4_subnet_mask": body.get("v4_subnet_mask", 0),
-                "tags": body.get("tags", []),
             }
             self.vpcs.append(entry)
             return {"vpc": entry}
@@ -263,7 +268,8 @@ class FakeVultrApi:
         context.status_code = 204
 
         collections = {
-            "vpc2": self.vpcs,
+            "vpcs": self.vpcs,
+            "vpc2": self.legacy_vpcs,
             "firewalls": self.firewall_groups,
             "ssh-keys": self.ssh_keys,
             "instances": self.instances,
@@ -278,6 +284,11 @@ class FakeVultrApi:
                 target = collections[collection_name]
                 remaining = [e for e in target if e.get("id") != entry_id]
                 target[:] = remaining
+            if collection_name == "instances":
+                # Deleting an instance detaches its block storage.
+                for block in self.blocks:
+                    if block.get("attached_to_instance") == entry_id:
+                        block["attached_to_instance"] = ""
                 return {}
 
         record_match = re.match(r"^/domains/([^/]+)/records/([^/]+)$", path)

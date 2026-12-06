@@ -11,7 +11,8 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
 
 from ccai.provisioning.model.cloud.cloudobjectbucket import (
     CloudObjectBucket
@@ -28,6 +29,7 @@ from ccai.provisioning.venues.digitalocean.dotagtranslator import (
 from ccai.restclient.digitalocean.digitaloceanapierror import (
     SpacesRequestError
 )
+from ccai.provisioning.venues.destroysweep import DestroySweep
 
 
 class SpacesManager:
@@ -145,51 +147,70 @@ class SpacesManager:
         return rtnval
 
     def destroy(self, *, run_id: str, names: List[str], region: str,
-                aspects: Any) -> List[str]:
+                aspects: Any, regions: Optional[Dict[str, str]] = None,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy Spaces buckets created for the run.
 
             :param run_id: Run identifier.
             :param names: Neutral bucket names from the run's spec.
-            :param region: Spaces region slug.
+            :param region: Fallback Spaces region slug.
             :param aspects: Aspects.
+            :param regions: Bucket name -> the bucket's own region.
+            :param sweep: Optional DestroySweep collecting failures.
 
             :returns: List of destroyed bucket names.
         """
+        own_sweep = sweep is None
+        if sweep is None:
+            sweep = DestroySweep(venue_name="digitalocean")
         deleted: List[str] = []
         for name in names:
             bucket = self._bucket_name(run_id=run_id, name=name)
-            try:
-                s3 = self._client.spaces(region=region)
-                s3.delete_bucket(Bucket=bucket)
-                deleted.append(bucket)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+            # MYT-410: a bucket is deleted in the region it was created in
+            # (the bucket's own region; ``region`` is the fallback).
+            bucket_region = (regions or {}).get(name, None) or region
+
+            def _delete(bucket_name: str = bucket,
+                        where: str = bucket_region) -> None:
+                if not self._bucket_exists(bucket=bucket_name, region=where):
+                    return
+                s3 = self._client.spaces(region=where)
+                s3.delete_bucket(Bucket=bucket_name)
+                deleted.append(bucket_name)
+                return
+
+            sweep.run(step="bucket {}".format(bucket), func=_delete)
+        if own_sweep is True:
+            sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 
-    def list_owned(self, *, run_id: str, names: List[str], region: str
+    def list_owned(self, *, run_id: str, names: List[str], region: str,
+                   regions: Optional[Dict[str, str]] = None
                    ) -> List[ProvisionedResource]:
         """
             Return owned Spaces buckets for the run as ProvisionedResources.
 
             :param run_id: Run identifier.
             :param names: Neutral bucket names from the run's spec.
-            :param region: Spaces region slug.
+            :param region: Fallback Spaces region slug.
+            :param regions: Bucket name -> the bucket's own region.
+
+
 
             :returns: List of ProvisionedResource entries.
         """
         out: List[ProvisionedResource] = []
         for name in names:
             bucket = self._bucket_name(run_id=run_id, name=name)
-            exists = self._bucket_exists(bucket=bucket, region=region)
+            bucket_region = (regions or {}).get(name, None) or region
+            exists = self._bucket_exists(bucket=bucket, region=bucket_region)
             if exists is not True:
                 continue
             attributes: Dict[str, Any] = {}
             attributes["bucket"] = bucket
-            attributes["region"] = region
+            attributes["region"] = bucket_region
             entry = ProvisionedResource(
                 kind=self.KIND, name=name, venue_id=bucket,
                 attributes=attributes, tags={},

@@ -14,8 +14,12 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import os
+import time
+
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
 
 from ccai.provisioning.venues.nutanix.nutanixspec import NutanixSpec
@@ -25,8 +29,11 @@ from ccai.provisioning.venues.nutanix.nutanixvenueconfig import (
 from ccai.provisioning.venues.nutanix.ntxcategorytranslator import (
     NtxCategoryTranslator
 )
+from ccai.provisioning.venues.nutanix.ntxerrors import (
+    NtxDestroyTimeoutError
+)
 from ccai.provisioning.venues.nutanix.ntxnaming import (
-    resource_name_for, run_id_short
+    resource_name_for, run_name_suffix
 )
 
 
@@ -69,6 +76,12 @@ class NtxDestroyStages:
         """
             Tear down every run-owned resource in reverse order.
 
+            Ownership: a VM by its run-id Category; every other entity by
+            its run-scoped name (the spec's names, or with no spec the
+            run-scoped ``-<token>`` suffix).  Entities named the legacy
+            ``<name>-<run-id[:8]>`` way carry no run marker and may be
+            another venue's, so they are not matched.
+
             :param spec: The :class:`NutanixSpec`, or ``None`` when
                 destroying from a persisted run id.
             :param run_id: The provisioning run id.
@@ -77,188 +90,169 @@ class NtxDestroyStages:
             :param aspects: Behaviour control for the interop client.
 
             :returns: ``None``.
+
+            :raises: ProvisioningDestroyError after the sweep when any
+                delete failed (D42 P3).
         """
-        self._destroy_vms(spec=spec, run_id=run_id, aspects=aspects)
-        self._destroy_volume_groups(spec=spec, run_id=run_id,
-                                    aspects=aspects)
-        self._destroy_security_policies(spec=spec, run_id=run_id,
-                                        aspects=aspects)
-        self._destroy_subnets(spec=spec, run_id=run_id, aspects=aspects)
-        self._destroy_vpcs(spec=spec, run_id=run_id, aspects=aspects)
-        self._cleanup_vpn_devices(vpn_records=vpn_records,
-                                  vpn_control_plane=vpn_control_plane,
-                                  aspects=aspects)
+        sweep = DestroySweep(venue_name="nutanix")
+        deleted_vm_uuids = self._destroy_vms(run_id=run_id, sweep=sweep,
+                                             aspects=aspects)
+        # Prism deletes VMs asynchronously and vms.delete returns no task:
+        # their NICs still hold the subnets until the VMs are gone.
+        sweep.run(step="wait for VM deletion",
+                  func=lambda: self._wait_vms_gone(
+                      vm_uuids=deleted_vm_uuids, aspects=aspects))
+
+        self._destroy_named(
+            kind="volume group", sweep=sweep,
+            live=self._client.volume_groups.list(aspects=aspects),
+            wanted=self._run_names(spec=spec, run_id=run_id,
+                                   kind="volumes"),
+            run_id=run_id, spec=spec,
+            delete=lambda entity: self._client.volume_groups.delete(
+                volume_group_uuid=entity.uuid, aspects=aspects))
+        self._destroy_named(
+            kind="security policy", sweep=sweep,
+            live=self._client.security_policies.list(aspects=aspects),
+            wanted=self._run_names(spec=spec, run_id=run_id,
+                                   kind="security_groups"),
+            run_id=run_id, spec=spec,
+            delete=lambda entity: self._client.security_policies.delete(
+                policy_uuid=entity.uuid, aspects=aspects))
+        self._destroy_named(
+            kind="subnet", sweep=sweep,
+            live=self._client.subnets.list(aspects=aspects),
+            wanted=self._run_names(spec=spec, run_id=run_id,
+                                   kind="subnets"),
+            run_id=run_id, spec=spec,
+            delete=lambda entity: self._client.subnets.delete(
+                subnet_uuid=entity.uuid, aspects=aspects))
+        self._destroy_named(
+            kind="vpc", sweep=sweep,
+            live=self._client.vpcs.list(aspects=aspects),
+            wanted=self._run_names(spec=spec, run_id=run_id,
+                                   kind="networks"),
+            run_id=run_id, spec=spec,
+            delete=lambda entity: self._client.vpcs.delete(
+                vpc_uuid=entity.uuid, aspects=aspects))
+
+        sweep.run(step="deregister VPN devices",
+                  func=lambda: self._cleanup_vpn_devices(
+                      vpn_records=vpn_records,
+                      vpn_control_plane=vpn_control_plane, aspects=aspects))
+        sweep.raise_if_failed()
         return
 
-    def _owned_suffix(self, *, run_id: str) -> str:
+    def _destroy_vms(self, *, run_id: str, sweep: DestroySweep,
+                     aspects: Any) -> List[str]:
         """
-            Return the venue-name suffix marking run ownership.
+            Power off then delete every VM carrying the run-id Category.
 
             :param run_id: The provisioning run id.
+            :param sweep: The destroy sweep collecting failures.
+            :param aspects: Behaviour control for the interop client.
 
-            :returns: The ``-<run-id-short>`` ownership suffix.
+            :returns: The uuids of the VMs whose delete was issued.
         """
-        rtnval = "-" + run_id_short(run_id=run_id)
+        deleted: List[str] = []
+        for vm in self._client.vms.list(aspects=aspects):
+            if self._category_translator.run_id_of(vm=vm) != run_id:
+                continue
+            if sweep.attempt(step="delete VM {}".format(vm.name),
+                             func=lambda vm=vm: self._delete_vm(
+                                 vm_uuid=vm.uuid, aspects=aspects)):
+                deleted.append(vm.uuid)
+        rtnval = deleted
         return rtnval
 
-    def _destroy_vms(self, *, spec: Optional[NutanixSpec], run_id: str,
-                     aspects: Any) -> None:
+    def _delete_vm(self, *, vm_uuid: str, aspects: Any) -> None:
         """
-            Power off then delete every run-owned VM.
+            Power off then delete one VM.
 
-            Ownership is decided by the ``codecraftai-run-id`` Category when
-            present and otherwise by the venue-name suffix.
-
-            :param spec: The :class:`NutanixSpec` or ``None``.
-            :param run_id: The provisioning run id.
+            :param vm_uuid: The VM uuid.
             :param aspects: Behaviour control for the interop client.
-
-            :returns: ``None``.
         """
-        suffix = self._owned_suffix(run_id=run_id)
-        owned_names = self._owned_vm_names(spec=spec, run_id=run_id)
-
-        live = self._client.vms.list(aspects=aspects)
-        for vm in live:
-            embedded_run_id = self._category_translator.run_id_of(vm=vm)
-            if embedded_run_id is not None and len(embedded_run_id) > 0:
-                owned = embedded_run_id == run_id
-            elif spec is not None:
-                owned = vm.name in owned_names
-            else:
-                owned = vm.name.endswith(suffix)
-            if not owned:
-                continue
-
-            power_handle = self._client.vms.power_off(vm_uuid=vm.uuid,
-                                                      aspects=aspects)
-            power_handle.wait(aspects=aspects)
-            self._client.vms.delete(vm_uuid=vm.uuid, aspects=aspects)
+        power_handle = self._client.vms.power_off(vm_uuid=vm_uuid,
+                                                  aspects=aspects)
+        power_handle.wait(aspects=aspects)
+        self._client.vms.delete(vm_uuid=vm_uuid, aspects=aspects)
         return
 
-    def _destroy_volume_groups(self, *, spec: Optional[NutanixSpec],
-                               run_id: str, aspects: Any) -> None:
+    def _wait_vms_gone(self, *, vm_uuids: List[str], aspects: Any) -> None:
         """
-            Delete every run-owned volume group.
+            Poll until none of the deleted VMs is listed any more.
+
+            :param vm_uuids: The uuids of the deleted VMs.
+            :param aspects: Aspects (``verify_timeout`` / ``verify_interval``).
+
+            :raises: NtxDestroyTimeoutError when a VM is still listed at the
+                deadline.
+        """
+        pending = set(vm_uuids)
+        if len(pending) == 0:
+            return
+        timeout_s = float(getattr(aspects, "verify_timeout", None) or 600.0)
+        interval_s = float(getattr(aspects, "verify_interval", None) or 2.0)
+        deadline = time.monotonic() + timeout_s
+        while True:
+            listed = set(vm.uuid for vm in self._client.vms.list(
+                aspects=aspects))
+            remaining = pending & listed
+            if len(remaining) == 0:
+                return
+            if time.monotonic() >= deadline:
+                err_msg_lines = ["Nutanix VMs were still listed after their "
+                                 "delete."]
+                err_msg_lines.append("VMS: {}".format(
+                    ", ".join(sorted(remaining))))
+                err_msg_lines.append("TIMEOUT: {}s".format(timeout_s))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise NtxDestroyTimeoutError(err_msg)
+            time.sleep(interval_s)
+
+    @staticmethod
+    def _run_names(*, spec: Optional[NutanixSpec], run_id: str,
+                   kind: str) -> List[str]:
+        """
+            Compute the run-scoped venue names of one spec collection.
 
             :param spec: The :class:`NutanixSpec` or ``None``.
             :param run_id: The provisioning run id.
-            :param aspects: Behaviour control for the interop client.
+            :param kind: The spec collection attribute.
 
-            :returns: ``None``.
+            :returns: The run-scoped names (empty without a spec).
         """
-        suffix = self._owned_suffix(run_id=run_id)
-        owned_names: List[str] = []
-        if spec is not None:
-            for volume in spec.volumes:
-                owned_names.append(resource_name_for(
-                    spec_name=volume.name, run_id=run_id
-                ))
+        if spec is None:
+            rtnval: List[str] = []
+            return rtnval
+        rtnval = [resource_name_for(spec_name=entry.name, run_id=run_id)
+                  for entry in getattr(spec, kind)]
+        return rtnval
 
-        live = self._client.volume_groups.list(aspects=aspects)
-        for volume_group in live:
-            if spec is not None:
-                owned = volume_group.name in owned_names
-            else:
-                owned = volume_group.name.endswith(suffix)
-            if not owned:
-                continue
-            self._client.volume_groups.delete(
-                volume_group_uuid=volume_group.uuid, aspects=aspects
-            )
-        return
-
-    def _destroy_security_policies(self, *, spec: Optional[NutanixSpec],
-                                   run_id: str, aspects: Any) -> None:
+    def _destroy_named(self, *, kind: str, sweep: DestroySweep,
+                       live: List[Any], wanted: List[str], run_id: str,
+                       spec: Optional[NutanixSpec], delete: Any) -> None:
         """
-            Delete every run-owned Flow security policy.
+            Delete the live entities carrying one of the run's names.
 
-            :param spec: The :class:`NutanixSpec` or ``None``.
+            :param kind: The entity kind, for failure messages.
+            :param sweep: The destroy sweep collecting failures.
+            :param live: The live entity records.
+            :param wanted: The run-scoped names (with a spec).
             :param run_id: The provisioning run id.
-            :param aspects: Behaviour control for the interop client.
-
-            :returns: ``None``.
-        """
-        suffix = self._owned_suffix(run_id=run_id)
-        owned_names: List[str] = []
-        if spec is not None:
-            for sg in spec.security_groups:
-                owned_names.append(resource_name_for(
-                    spec_name=sg.name, run_id=run_id
-                ))
-
-        live = self._client.security_policies.list(aspects=aspects)
-        for policy in live:
-            if spec is not None:
-                owned = policy.name in owned_names
-            else:
-                owned = policy.name.endswith(suffix)
-            if not owned:
-                continue
-            self._client.security_policies.delete(
-                policy_uuid=policy.uuid, aspects=aspects
-            )
-        return
-
-    def _destroy_subnets(self, *, spec: Optional[NutanixSpec],
-                         run_id: str, aspects: Any) -> None:
-        """
-            Delete every run-owned subnet.
-
             :param spec: The :class:`NutanixSpec` or ``None``.
-            :param run_id: The provisioning run id.
-            :param aspects: Behaviour control for the interop client.
-
-            :returns: ``None``.
+            :param delete: Callable deleting one entity.
         """
-        suffix = self._owned_suffix(run_id=run_id)
-        owned_names: List[str] = []
-        if spec is not None:
-            for subnet in spec.subnets:
-                owned_names.append(resource_name_for(
-                    spec_name=subnet.name, run_id=run_id
-                ))
-
-        live = self._client.subnets.list(aspects=aspects)
-        for subnet in live:
+        suffix = run_name_suffix(run_id=run_id)
+        for entity in live:
             if spec is not None:
-                owned = subnet.name in owned_names
+                owned = entity.name in wanted
             else:
-                owned = subnet.name.endswith(suffix)
+                owned = entity.name.endswith(suffix)
             if not owned:
                 continue
-            self._client.subnets.delete(subnet_uuid=subnet.uuid,
-                                        aspects=aspects)
-        return
-
-    def _destroy_vpcs(self, *, spec: Optional[NutanixSpec], run_id: str,
-                      aspects: Any) -> None:
-        """
-            Delete every run-owned Flow VPC.
-
-            :param spec: The :class:`NutanixSpec` or ``None``.
-            :param run_id: The provisioning run id.
-            :param aspects: Behaviour control for the interop client.
-
-            :returns: ``None``.
-        """
-        suffix = self._owned_suffix(run_id=run_id)
-        owned_names: List[str] = []
-        if spec is not None:
-            for network in spec.networks:
-                owned_names.append(resource_name_for(
-                    spec_name=network.name, run_id=run_id
-                ))
-
-        live = self._client.vpcs.list(aspects=aspects)
-        for vpc in live:
-            if spec is not None:
-                owned = vpc.name in owned_names
-            else:
-                owned = vpc.name.endswith(suffix)
-            if not owned:
-                continue
-            self._client.vpcs.delete(vpc_uuid=vpc.uuid, aspects=aspects)
+            sweep.run(step="delete {} {}".format(kind, entity.name),
+                      func=lambda entity=entity: delete(entity))
         return
 
     def _cleanup_vpn_devices(self, *, vpn_records: List[Dict[str, Any]],
@@ -283,24 +277,3 @@ class NtxDestroyStages:
             delete_vpn_device(vpn_control_plane=vpn_control_plane,
                               device_id=device_id, aspects=aspects)
         return
-
-    def _owned_vm_names(self, *, spec: Optional[NutanixSpec],
-                        run_id: str) -> List[str]:
-        """
-            Compute the venue-side VM names owned by the run.
-
-            :param spec: The :class:`NutanixSpec` or ``None``.
-            :param run_id: The provisioning run id.
-
-            :returns: The list of run-owned venue-side VM names.
-        """
-        names: List[str] = []
-        if spec is None:
-            rtnval = names
-            return rtnval
-
-        for instance in spec.instances:
-            names.append(resource_name_for(spec_name=instance.name,
-                                           run_id=run_id))
-        rtnval = names
-        return rtnval

@@ -19,7 +19,9 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
 )
 from ccai.provisioning.model.cloud.provisioningplan import ProvisioningPlan
 from ccai.provisioning.venues.vultr.vultrclient import VultrClient
-from ccai.provisioning.venues.vultr.vultrresources import find_named
+from ccai.provisioning.venues.vultr.vultrresources import (
+    find_named, find_named_vpc
+)
 from ccai.provisioning.venues.vultr.vultrspec import VultrSpec
 
 
@@ -100,9 +102,15 @@ class VultrPlanBuilder:
             rtnval = ProvisioningPlan(actions=actions)
             return rtnval
 
-        self._plan_collection(actions=actions, kind="network", path="/vpc2",
-                              collection_key="vpcs", run_id=run_id,
-                              entries=spec.networks)
+        # Networks: the run's VPC on /vpcs or on the legacy /vpc2.
+        for net in spec.networks:
+            existing, _ = find_named_vpc(client=self._client, run_id=run_id,
+                                         name=net.name)
+            intent = PlannedActionIntent.CREATE
+            if existing is not None:
+                intent = PlannedActionIntent.SKIP
+            actions.append(self._action(intent=intent, kind="network",
+                                        name=net.name))
         self._plan_collection(actions=actions, kind="sg", path="/firewalls",
                               collection_key="firewall_groups", run_id=run_id,
                               entries=spec.security_groups)

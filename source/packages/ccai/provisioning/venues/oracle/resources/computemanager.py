@@ -20,6 +20,7 @@ from ccai.restclient.oracle.ocipagination import (
 
 import base64
 import os
+import re
 
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -41,6 +42,7 @@ from ccai.provisioning.venues.oracle.ocisessionfactory import (
     OciSessionFactory
 )
 from ccai.provisioning.venues.oracle.ocierrors import OciValidationError
+from ccai.provisioning.venues.oracle.ocitask import wait_until
 from ccai.provisioning.venues.oracle.ociidempotency import (
     belongs_to_run, matches_resource, resource_name_of
 )
@@ -56,6 +58,29 @@ from ccai.provisioning.venues.oracle.resources.imageresolver import (
 _LIVE_STATES = frozenset({
     "PROVISIONING", "RUNNING", "STARTING", "STOPPING", "STOPPED",
 })
+
+
+# The size catalog names a flexible-shape size ``<base>.Flex.<n>`` /
+# ``<base>.Flex.M<n>`` so every catalog token keeps a distinct SKU; OCI's shape
+# is the ``<base>.Flex`` part and the OCPUs / memory go in ``shapeConfig``.
+_CATALOG_FLEX_SKU = re.compile(r"^(?P<base>.+\.Flex)\.M?\d+$")
+
+
+def split_catalog_flex_sku(*, sku: str) -> Optional[str]:
+    """
+        Return the OCI base shape of a catalog flexible-shape SKU.
+
+        :param sku: The catalog SKU, e.g. ``VM.Standard.E4.Flex.1``.
+
+        :returns: The base shape (``VM.Standard.E4.Flex``), or ``None`` when
+            the SKU is not a catalog flexible-shape SKU.
+    """
+    match = _CATALOG_FLEX_SKU.match(sku) if sku is not None else None
+    if match is None:
+        rtnval = None
+        return rtnval
+    rtnval = match.group("base")
+    return rtnval
 
 
 def is_bm_gpu_shape(*, shape: str) -> bool:
@@ -133,6 +158,9 @@ class ComputeManager:
             native = size_catalog.resolve(token=instance.size,
                                           venue=self.VENUE_NAME)
             effective = native if native is not None else instance.size
+            base_shape = split_catalog_flex_sku(sku=effective)
+            if native is not None and base_shape is not None:
+                effective = base_shape
             rtnval = effective
             return rtnval
 
@@ -165,6 +193,37 @@ class ComputeManager:
                 raise OciValidationError(err_msg)
 
         rtnval = sku
+        return rtnval
+
+    def resolve_shape_config(self, *, instance: CloudInstance
+                             ) -> Optional[Dict[str, Any]]:
+        """
+            Return the ``shapeConfig`` a catalog size needs on OCI.
+
+            A catalog size that maps to a flexible shape launches the base
+            ``*.Flex`` shape with the entry's OCPUs (one OCPU is two vCPUs on
+            OCI) and memory.
+
+            :param instance: The neutral CloudInstance.
+
+            :returns: ``{"ocpus", "memoryInGBs"}`` (wire spelling), or
+                ``None`` when the size needs no shape config.
+        """
+        accelerators = instance.accelerators if instance.accelerators is not None else []
+        if len(accelerators) > 0:
+            rtnval = None
+            return rtnval
+
+        size_catalog = CloudInstanceSizeCatalog.default()
+        native = size_catalog.resolve(token=instance.size,
+                                      venue=self.VENUE_NAME)
+        if native is None or split_catalog_flex_sku(sku=native) is None:
+            rtnval = None
+            return rtnval
+
+        vcpu = size_catalog.vcpu(token=instance.size)
+        memory_gb = size_catalog.memory_gb(token=instance.size)
+        rtnval = {"ocpus": max(1, vcpu // 2), "memoryInGBs": memory_gb}
         return rtnval
 
     def render_user_data(self, *, instance: CloudInstance,
@@ -299,6 +358,11 @@ class ComputeManager:
         launch_kwargs["compartment_id"] = compartment_id
         launch_kwargs["availability_domain"] = availability_domain
         launch_kwargs["shape"] = shape
+        shape_config = self.resolve_shape_config(instance=desired)
+        if shape_config is not None:
+            # A plain dict is sent verbatim, so the keys are already in the
+            # wire spelling (restclient-oracle has no shape-config model).
+            launch_kwargs["shape_config"] = shape_config
         launch_kwargs["display_name"] = "codecraftai-{}-{}".format(
             run_id, desired.name
         )
@@ -375,12 +439,16 @@ class ComputeManager:
         rtnval = out
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[Dict[str, Any]]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                failures: Optional[List[str]] = None) -> List[Dict[str, Any]]:
         """
             Terminate every owned instance and return per-instance vpn info.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param failures: Optional list collecting one line per failed
+                             delete; when omitted a failure is skipped as
+                             before.
 
             :returns: List of dicts ``{"instance_id", "vpn_device_id",
                       "had_vpn_join"}``.
@@ -405,12 +473,55 @@ class ComputeManager:
             })
             try:
                 client.terminate_instance(instance_id=instance_id)
-            except Exception:
-                # Best-effort teardown; a failed delete must not stop the remaining
-                # resources of the run from being torn down.
-                pass
+                records[-1]["terminate_requested"] = True
+            except Exception as delete_error:
+                # Keep sweeping; the caller raises the collected
+                # failures once every delete was attempted.
+                records[-1]["terminate_requested"] = False
+                if failures is not None:
+                    failures.append("INSTANCE {}: {}".format(
+                        instance_id, delete_error))
         rtnval = records
         return rtnval
+
+    def wait_terminated(self, *, instance_ids: List[str],
+                        aspects: Any) -> None:
+        """
+            Wait until every listed instance reports ``TERMINATED`` (or is
+            no longer listed).
+
+            :param instance_ids: The instance OCIDs whose termination was
+                                 requested.
+            :param aspects: Aspects (``verify_timeout`` /
+                            ``verify_interval``).
+
+            :raises: OciWaitTimeoutError when an instance is still not
+                terminated at the deadline.
+        """
+        pending = set(entry for entry in instance_ids
+                      if entry is not None and len(entry) > 0)
+        if len(pending) == 0:
+            return
+
+        client = self._compute()
+        compartment_id = self._session_factory.region_config.compartment_id
+
+        def _all_terminated() -> bool:
+            response = list_call_get_all_results(
+                client.list_instances, compartment_id=compartment_id)
+            for instance in response.data:
+                if getattr(instance, "id", "") not in pending:
+                    continue
+                if getattr(instance, "lifecycle_state", "") != "TERMINATED":
+                    rtnval = False
+                    return rtnval
+            rtnval = True
+            return rtnval
+
+        wait_until(predicate=_all_terminated, aspects=aspects,
+                   description="OCI instances terminated before dependent "
+                               "deletes")
+        return
 
     def list_owned(self, *, run_id: str) -> List[ProvisionedResource]:
         """

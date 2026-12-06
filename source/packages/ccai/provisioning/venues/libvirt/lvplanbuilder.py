@@ -57,6 +57,16 @@ class LvPlanBuilder:
             self._domain_builder: LvDomainXmlBuilder = domain_builder
         else:
             self._domain_builder = LvDomainXmlBuilder()
+        self._legacy_names: bool = False
+        return
+
+    def set_legacy_names(self, *, legacy: bool) -> None:
+        """
+            Select the pre-1.4 venue-side names for the current operation.
+
+            :param legacy: Whether the run uses legacy names (D42 P1).
+        """
+        self._legacy_names = legacy
         return
 
     def plan(self, *, spec: Optional[LibvirtSpec], run_id: str,
@@ -107,7 +117,8 @@ class LvPlanBuilder:
 
         for network in spec.networks:
             venue_name = resource_name_for(spec_name=network.name,
-                                           run_id=run_id)
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
             if venue_name in live_names:
                 intent = PlannedActionIntent.SKIP
             else:
@@ -139,7 +150,8 @@ class LvPlanBuilder:
 
         for volume in spec.volumes:
             venue_name = resource_name_for(spec_name=volume.name,
-                                           run_id=run_id)
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
             if venue_name in live_names:
                 intent = PlannedActionIntent.SKIP
             else:
@@ -169,7 +181,8 @@ class LvPlanBuilder:
 
         for instance in spec.instances:
             venue_name = resource_name_for(spec_name=instance.name,
-                                           run_id=run_id)
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
             existing = live_by_name.get(venue_name, None)
 
             if existing is None:

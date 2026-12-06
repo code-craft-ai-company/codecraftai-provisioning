@@ -21,7 +21,7 @@ from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
 from ccai.provisioning.venues.proxmox.pvenaming import (
-    OWNER_TAG, RUN_ID_TAG_PREFIX, has_run_id_tag
+    has_run_id_tag, is_ownership_tag
 )
 from ccai.provisioning.venues.proxmox.pvetagtranslator import (
     PveTagTranslator
@@ -96,9 +96,7 @@ class PveInventory:
         """
         user_tags: List[str] = []
         for token in pve_tags:
-            if token == OWNER_TAG:
-                continue
-            if token.startswith(RUN_ID_TAG_PREFIX):
+            if is_ownership_tag(tag=token):
                 continue
             user_tags.append(token)
         rtnval = PveTagTranslator.from_pve(pve_tags=user_tags)

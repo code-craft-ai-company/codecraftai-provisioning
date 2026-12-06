@@ -31,6 +31,11 @@ from ccai.tests.provisioning.venues.nutanix._specfactory import (
     basic_spec, make_config, resized_spec, volume_spec
 )
 
+from ccai.provisioning.venues.nutanix.ntxnaming import resource_name_for
+
+# The VM name apply gives instance "node" (run-scoped since D42 P1).
+_NODE_VM_NAME = resource_name_for(spec_name="node", run_id="testrun01")
+
 
 def _provisioner(*, venue, spec, client=None, vpn_control_plane=None):
     """
@@ -118,7 +123,7 @@ def test_apply_with_vpn_join_renders_base64_cloud_init(venue, aspects):
                                client=client, vpn_control_plane=vpn)
     provisioner.apply(aspects=aspects)
 
-    user_data = client.vm_user_data["node-testrun0"]
+    user_data = client.vm_user_data[_NODE_VM_NAME]
     assert user_data is not None
     decoded = b64decode(user_data.encode("utf-8")).decode("utf-8")
     assert decoded.startswith("#cloud-config")
@@ -167,7 +172,7 @@ def test_apply_realises_vm_vcpu_memory_drift_in_place(venue,
     resized = result.updated[0]
     assert resized.attributes["num_vcpus"] == 4
 
-    live_vm = client.vms_state["node-testrun0"]
+    live_vm = client.vms_state[_NODE_VM_NAME]
     assert live_vm.num_vcpus == 4
 
 
@@ -240,7 +245,7 @@ def test_destroy_cleans_up_tailscale_device(venue, confirm_aspects):
     provisioner.apply(aspects=confirm_aspects)
     provisioner.destroy(aspects=confirm_aspects)
 
-    assert vpn.deleted_device_ids == ["node-testrun0"]
+    assert vpn.deleted_device_ids == [_NODE_VM_NAME]
 
 
 def test_inventory_lists_run_owned_vm(venue, aspects, tmp_path):

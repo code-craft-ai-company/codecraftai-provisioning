@@ -21,11 +21,12 @@ from ccai.provisioning.venues.digitalocean.doclient import (
     DigitalOceanClient
 )
 from ccai.provisioning.venues.digitalocean.doidempotency import (
-    matches_name, belongs_to_run, run_tag_string
+    matches_name, belongs_to_run, legacy_run_tag_string, run_tag_string
 )
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.digitalocean.doresolver import DoResolver
 from ccai.provisioning.venues.digitalocean.dotagtranslator import (
-    base_resource_tags, from_do, to_do, to_flat, RESOURCE_NAME_TAG_KEY
+    base_resource_tags, decode_wire, encode_wire, RESOURCE_NAME_TAG_KEY
 )
 from ccai.provisioning.venues.digitalocean.douserdatarenderer import (
     DoUserDataRenderer
@@ -106,10 +107,19 @@ class DropletManager:
 
             :returns: A list of Droplet dicts.
         """
-        rtnval = collect_all_pages(
+        found = collect_all_pages(
             list_fn=self._client.droplets.list, data_key="droplets",
             tag_name=run_tag_string(run_id=run_id),
         )
+        # D42 P1: droplets of runs applied by earlier releases carry the
+        # legacy 'ccai:owner=<run>' tag.
+        seen = set(str(droplet.get("id", "")) for droplet in found)
+        for droplet in collect_all_pages(
+                list_fn=self._client.droplets.list, data_key="droplets",
+                tag_name=legacy_run_tag_string(run_id=run_id)):
+            if str(droplet.get("id", "")) not in seen:
+                found.append(droplet)
+        rtnval = found
         return rtnval
 
     def find(self, *, run_id: str, name: str) -> Optional[Dict[str, Any]]:
@@ -153,8 +163,9 @@ class DropletManager:
                region: str, vpc_uuid: str, ssh_key_ids: List[Any],
                default_tags: List[Dict[str, str]],
                authkey: Optional[str] = None,
-               aspects: Any = None) -> Tuple[ProvisionedResource,
-                                             Dict[str, Any]]:
+               aspects: Any = None,
+               index: int = 0) -> Tuple[ProvisionedResource,
+                                        Dict[str, Any]]:
         """
             Match-then-act create-or-reuse for a Droplet.
 
@@ -175,10 +186,10 @@ class DropletManager:
             resource_kind=self.KIND, extra=dict(desired.tags),
             defaults=default_tags,
         )
-        do_tags = to_do(neutral_tags=neutral_tags)
+        do_tags = encode_wire(neutral_tags=neutral_tags)
 
         user_data = self._user_data_renderer.render(
-            instance=desired, authkey=authkey
+            instance=desired, authkey=authkey, index=index, run_id=run_id
         )
         info: Dict[str, Any] = {}
         info["user_data_body"] = user_data
@@ -227,8 +238,9 @@ class DropletManager:
         )
         return rtnval, info
 
-    def destroy(self, *, run_id: str,
-                aspects: Any) -> List[Dict[str, Any]]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None
+                ) -> List[Dict[str, Any]]:
         """
             Destroy every owned Droplet for the run.
 
@@ -237,24 +249,29 @@ class DropletManager:
 
             :returns: A list of records describing destroyed Droplets.
         """
+        own_sweep = sweep is None
+        if sweep is None:
+            sweep = DestroySweep(venue_name="digitalocean")
         destroyed: List[Dict[str, Any]] = []
         for droplet in self._run_droplets(run_id=run_id):
             do_tags = droplet.get("tags", [])
             if not belongs_to_run(do_tags=do_tags, run_id=run_id):
                 continue
             droplet_id = droplet.get("id", "")
-            flat = to_flat(do_tags=do_tags)
-            try:
-                self._client.droplets.destroy(droplet_id=droplet_id)
-                destroyed.append({
-                    "droplet_id": droplet_id,
-                    "instance_name": flat.get(RESOURCE_NAME_TAG_KEY, ""),
-                    "vpn_device_id": None,
-                })
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+            instance_name = droplet.get("name", "") or decode_wire(
+                do_tags=do_tags).get(RESOURCE_NAME_TAG_KEY, "")
+
+            def _destroy(drop_id: Any = droplet_id,
+                         name: str = instance_name) -> None:
+                self._client.droplets.destroy(droplet_id=drop_id)
+                destroyed.append({"droplet_id": drop_id,
+                                  "instance_name": name,
+                                  "vpn_device_id": None})
+                return
+
+            sweep.run(step="droplet {}".format(droplet_id), func=_destroy)
+        if own_sweep is True:
+            sweep.raise_if_failed()
         rtnval = destroyed
         return rtnval
 
@@ -271,8 +288,9 @@ class DropletManager:
             do_tags = droplet.get("tags", [])
             if not belongs_to_run(do_tags=do_tags, run_id=run_id):
                 continue
-            flat = to_flat(do_tags=do_tags)
-            name = flat.get(RESOURCE_NAME_TAG_KEY, "")
+            flat = decode_wire(do_tags=do_tags)
+            name = droplet.get("name", "") or flat.get(RESOURCE_NAME_TAG_KEY,
+                                                       "")
             if len(name) == 0:
                 continue
             size_slug = droplet.get("size_slug", "")
@@ -286,7 +304,7 @@ class DropletManager:
             entry = ProvisionedResource(
                 kind=self.KIND, name=name,
                 venue_id=str(droplet.get("id", "")),
-                attributes=attributes, tags=from_do(do_tags=do_tags),
+                attributes=attributes, tags=decode_wire(do_tags=do_tags),
             )
             out.append(entry)
         rtnval = out

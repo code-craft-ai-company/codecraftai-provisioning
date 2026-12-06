@@ -18,7 +18,7 @@ from typing import Any, Callable, Dict, Optional
 from ccai.restclient.google.googleapierror import NotFound
 
 
-def wait_for_operation(*, operation: Any) -> Any:
+def wait_for_operation(*, operation: Any, aspects: Any = None) -> Any:
     """
         Block until a google-cloud long-running operation completes.
 
@@ -30,10 +30,21 @@ def wait_for_operation(*, operation: Any) -> Any:
         follow-up ``get`` races the create and 404s.
 
         :param operation: A Compute ``ExtendedOperation`` or TPU ``Operation``.
+        :param aspects: Optional aspects; ``verify_timeout`` bounds the wait
+                        (D31).  Without aspects the client default applies.
 
         :returns: The operation's result value (may be ``None``).
     """
-    rtnval = operation.result()
+    timeout = None
+    if aspects is not None:
+        if isinstance(aspects, dict):
+            timeout = aspects.get("verify_timeout", None)
+        else:
+            timeout = getattr(aspects, "verify_timeout", None)
+    if timeout is None:
+        rtnval = operation.result()
+    else:
+        rtnval = operation.result(timeout=float(timeout))
     return rtnval
 
 

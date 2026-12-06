@@ -15,12 +15,13 @@ __credits__ = []
 import json
 import os
 
-from typing import Any, List
+from typing import Any, List, Optional
 
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
 from ccai.provisioning.venues.linode.linodereader import LinodeReader
+from ccai.provisioning.venues.linode.linodespec import LinodeSpec
 from ccai.provisioning.venues.linode.linodetagtranslator import (
     LinodeTagTranslator
 )
@@ -30,8 +31,11 @@ class LinodeInventory:
     """
         Enumerator of owned Linode resources for a run.
 
-        Walks the tag-filtered listings of VPCs, firewalls, instances, and
-        volumes and emits :class:`ProvisionedResource` records.
+        Walks the tag-filtered listings of firewalls, instances and volumes
+        and the marker-matched VPCs (with their subnets), plus the untagged
+        kinds the spec declares (SSH keys, buckets, DNS records), and emits
+        :class:`ProvisionedResource` records under the names apply reports
+        them by (MYT-165).
     """
 
     def __init__(self, *, client: Any, reader: LinodeReader,
@@ -48,50 +52,23 @@ class LinodeInventory:
         self._translator: LinodeTagTranslator = translator
         return
 
-    def _name_from_label(self, *, obj: Any) -> str:
-        """
-            Recover a resource's neutral name from its venue-scoped label.
-
-            Linode VPCs carry NO tags, so the tag-derived name is always
-            absent for them and ProvisionedResource rejects the empty
-            result.  Apply names them ``codecraftai-<run_id>-<name>``, and
-            the reader matches ownership on that prefix, so the neutral name
-            is what follows it — the same convention, read backwards.
-
-            :param obj: The Linode object.
-
-            :returns: The neutral name, or an empty string when the label
-                does not carry one.
-        """
-        label = getattr(obj, "label", None)
-        if label is None:
-            rtnval = ""
-            return rtnval
-
-        prefix = self._reader.owned_prefix()
-        if label.startswith(prefix) is True:
-            rtnval = label[len(prefix):]
-            return rtnval
-
-        rtnval = ""
-        return rtnval
-
-    def _record_for(self, *, kind: str, obj: Any) -> ProvisionedResource:
+    def _record_for(self, *, kind: str, obj: Any,
+                    name: Optional[str] = None) -> ProvisionedResource:
         """
             Build a ProvisionedResource for an owned Linode object.
 
             :param kind: The neutral resource kind.
             :param obj: The Linode object.
+            :param name: The neutral name, for untagged kinds.
 
             :returns: A ProvisionedResource.
         """
         tags = getattr(obj, "tags", None)
         tag_list = list(tags) if tags is not None else []
-        name = self._translator.resource_name_of(strings=tag_list)
-        effective_name = name if name is not None else ""
-        if len(effective_name) == 0:
-            # Untagged kinds (VPCs) carry their name in the label instead.
-            effective_name = self._name_from_label(obj=obj)
+        effective_name = name
+        if effective_name is None:
+            effective_name = self._translator.resource_name_of(
+                strings=tag_list) or ""
         venue_id = str(getattr(obj, "id", ""))
         rtnval = ProvisionedResource(
             kind=kind, name=effective_name, venue_id=venue_id,
@@ -100,18 +77,31 @@ class LinodeInventory:
         )
         return rtnval
 
-    def list_run(self, *, aspects: Any) -> List[ProvisionedResource]:
+    def list_run(self, *, aspects: Any,
+                 spec: Optional[LinodeSpec] = None
+                 ) -> List[ProvisionedResource]:
         """
             Enumerate owned resources for the run.
 
             :param aspects: Aspects.
+            :param spec: The LinodeSpec, when known (untagged kinds and
+                legacy-labelled VPCs are found through it).
 
             :returns: A list of ProvisionedResource entries.
         """
         out: List[ProvisionedResource] = []
+        network_names = ([net.name for net in spec.networks]
+                         if spec is not None else None)
 
-        for vpc in self._reader.owned_vpcs():
-            out.append(self._record_for(kind="network", obj=vpc))
+        for vpc in self._reader.owned_vpcs(names=network_names):
+            out.append(self._record_for(
+                kind="network", obj=vpc,
+                name=self._reader.name_of_vpc(vpc=vpc, names=network_names)))
+            for subnet in (getattr(vpc, "subnets", None) or []):
+                label = getattr(subnet, "label", None)
+                if label:
+                    out.append(self._record_for(kind="subnet", obj=subnet,
+                                                name=label))
 
         for firewall in self._reader.all_owned(
                 collection=list(self._client.networking.firewalls())):
@@ -124,6 +114,26 @@ class LinodeInventory:
         for volume in self._reader.all_owned(
                 collection=list(self._client.volumes())):
             out.append(self._record_for(kind="volume", obj=volume))
+
+        if spec is not None:
+            for kp in spec.keypairs:
+                found = self._reader.find_sshkey(name=kp.name)
+                if found is not None:
+                    out.append(self._record_for(kind="keypair", obj=found,
+                                                name=kp.name))
+            for bucket in spec.buckets:
+                found = self._reader.find_bucket(name=bucket.name)
+                if found is not None:
+                    out.append(self._record_for(kind="bucket", obj=found,
+                                                name=bucket.name))
+            for record in spec.dns_records:
+                live = [entry for entry in self._reader.find_dns_records(
+                            zone=record.zone, name=record.name,
+                            record_type=record.record_type)
+                        if getattr(entry, "target", None) in record.values]
+                if len(live) > 0:
+                    out.append(self._record_for(kind="dns", obj=live[0],
+                                                name=record.name))
 
         rtnval = out
         return rtnval

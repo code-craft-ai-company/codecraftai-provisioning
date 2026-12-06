@@ -52,14 +52,20 @@ class ProvisioningStateStore:
         ``stages.log`` file is append-only.
     """
 
-    def __init__(self, *, root: Path) -> None:
+    def __init__(self, *, root: Path,
+                 lock_timeout_seconds: float = 30.0) -> None:
         """
             Construct a ProvisioningStateStore.
 
             :param root: Root directory; created on first use.
+            :param lock_timeout_seconds: Default wait for the index lock; a
+                                         call may override it (the engine
+                                         passes
+                                         ``ProvisioningAspects.lock_timeout_seconds``).
         """
         self._root: Path = Path(root)
         self._root.mkdir(parents=True, exist_ok=True)
+        self._lock_timeout_seconds: float = lock_timeout_seconds
         return
 
     @property
@@ -85,18 +91,22 @@ class ProvisioningStateStore:
 
     def create_run(self, *, runid: str,
                    spec_path: Optional[Union[str, Path]] = None,
-                   venues: Optional[List[str]] = None) -> Path:
+                   venues: Optional[List[str]] = None,
+                   lock_timeout_seconds: Optional[float] = None) -> Path:
         """
             Create the run directory and append an index entry.
 
             :param runid: Run identifier.
             :param spec_path: Source spec path string.
             :param venues: Venue names.
+            :param lock_timeout_seconds: Optional index-lock wait override.
 
             :returns: The created run directory Path.
         """
         rdir = self.run_dir(runid=runid)
-        rdir.mkdir(parents=True, exist_ok=True)
+        # Run directories hold the run's spec, results and inventory: owner
+        # only (MYT-667).
+        rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         started = datetime.datetime.now(datetime.timezone.utc).isoformat()
         spec_path_str = str(spec_path) if spec_path is not None else None
@@ -104,7 +114,8 @@ class ProvisioningStateStore:
                               status=RunStatus.STARTED,
                               spec_path=spec_path_str,
                               venues=venues if venues is not None else [])
-        self._append_index_entry(entry=entry)
+        self._append_index_entry(entry=entry,
+                                 lock_timeout_seconds=lock_timeout_seconds)
         rtnval = rdir
         return rtnval
 
@@ -116,7 +127,7 @@ class ProvisioningStateStore:
             :param state: RunState.
         """
         rdir = self.run_dir(runid=runid)
-        rdir.mkdir(parents=True, exist_ok=True)
+        rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
 
         spec_redacted = redact_for_persistence(value=state.spec)
         plan_redacted = redact_for_persistence(value=state.plan)
@@ -187,7 +198,7 @@ class ProvisioningStateStore:
             :param line: Single log line (newline appended automatically).
         """
         rdir = self.run_dir(runid=runid)
-        rdir.mkdir(parents=True, exist_ok=True)
+        rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         path = rdir / "stages.log"
         with open(str(path), "a") as fh:
             fh.write(line.rstrip("\n") + "\n")
@@ -202,7 +213,7 @@ class ProvisioningStateStore:
             :param landscape: Landscape dict.
         """
         rdir = self.run_dir(runid=runid)
-        rdir.mkdir(parents=True, exist_ok=True)
+        rdir.mkdir(parents=True, exist_ok=True, mode=0o700)
         write_tmp_then_rename(
             path=rdir / "landscape.yaml",
             content=yaml.safe_dump(landscape, sort_keys=True),
@@ -240,11 +251,13 @@ class ProvisioningStateStore:
         rtnval = all_runs[-1]
         return rtnval
 
-    def mark_destroyed(self, *, runid: str) -> None:
+    def mark_destroyed(self, *, runid: str,
+                       lock_timeout_seconds: Optional[float] = None) -> None:
         """
             Rename ``<runid>/`` to ``<runid>.destroyed/`` after clean destroy.
 
             :param runid: Run identifier.
+            :param lock_timeout_seconds: Optional index-lock wait override.
         """
         rdir = self.run_dir(runid=runid)
         if not rdir.exists():
@@ -252,18 +265,33 @@ class ProvisioningStateStore:
         target = self._root / "{}.destroyed".format(runid)
         os.replace(str(rdir), str(target))
 
-        self._update_index_status(runid=runid, status=RunStatus.DESTROYED)
+        self._update_index_status(runid=runid, status=RunStatus.DESTROYED,
+                                  lock_timeout_seconds=lock_timeout_seconds)
         return
 
-    def mark_finished(self, *, runid: str, status: RunStatus) -> None:
+    def mark_finished(self, *, runid: str, status: RunStatus,
+                      lock_timeout_seconds: Optional[float] = None) -> None:
         """
             Mark a run finished in the index.
 
             :param runid: Run identifier.
             :param status: Terminal RunStatus.
+            :param lock_timeout_seconds: Optional index-lock wait override.
         """
-        self._update_index_status(runid=runid, status=status)
+        self._update_index_status(runid=runid, status=status,
+                                  lock_timeout_seconds=lock_timeout_seconds)
         return
+
+    def _lock_timeout(self, *, override: Optional[float]) -> float:
+        """
+            Resolve the index-lock wait for one call.
+
+            :param override: Per-call value or None.
+
+            :returns: The timeout in seconds.
+        """
+        rtnval = override if override is not None else self._lock_timeout_seconds
+        return rtnval
 
     def _index_lock_path(self) -> Path:
         """
@@ -274,7 +302,9 @@ class ProvisioningStateStore:
         rtnval = self._root / "index.yaml.lock"
         return rtnval
 
-    def _append_index_entry(self, *, entry: RunIndexEntry) -> None:
+    def _append_index_entry(self, *, entry: RunIndexEntry,
+                            lock_timeout_seconds: Optional[float] = None
+                            ) -> None:
         """
             Append an index entry under an advisory cross-platform lock.
 
@@ -283,11 +313,14 @@ class ProvisioningStateStore:
             not lose each other's index entries.
 
             :param entry: The RunIndexEntry.
+            :param lock_timeout_seconds: Optional index-lock wait override.
 
             :raises: ProvisioningLockTimeoutError
         """
         index_path = self._root / "index.yaml"
-        with cross_platform_lock(path=self._index_lock_path()):
+        timeout = self._lock_timeout(override=lock_timeout_seconds)
+        with cross_platform_lock(path=self._index_lock_path(),
+                                 timeout_seconds=timeout):
             if index_path.exists():
                 with open(str(index_path), "r") as fh:
                     data = yaml.safe_load(fh) or []
@@ -300,8 +333,9 @@ class ProvisioningStateStore:
             )
         return
 
-    def _update_index_status(self, *, runid: str,
-                             status: RunStatus) -> None:
+    def _update_index_status(self, *, runid: str, status: RunStatus,
+                             lock_timeout_seconds: Optional[float] = None
+                             ) -> None:
         """
             Update the index entry's status + finished timestamp under an
             advisory cross-platform lock.
@@ -312,11 +346,14 @@ class ProvisioningStateStore:
 
             :param runid: Run identifier.
             :param status: New status.
+            :param lock_timeout_seconds: Optional index-lock wait override.
 
             :raises: ProvisioningLockTimeoutError
         """
         index_path = self._root / "index.yaml"
-        with cross_platform_lock(path=self._index_lock_path()):
+        timeout = self._lock_timeout(override=lock_timeout_seconds)
+        with cross_platform_lock(path=self._index_lock_path(),
+                                 timeout_seconds=timeout):
             if not index_path.exists():
                 return
             with open(str(index_path), "r") as fh:

@@ -15,7 +15,7 @@ from typing import Dict, Optional
 
 from ccai.provisioning.venues.google.gcptagging import (
     OWNER_LABEL_KEY, OWNER_LABEL_VALUE, RESOURCE_NAME_LABEL_KEY,
-    RUN_ID_LABEL_KEY
+    RUN_ID_LABEL_KEY, sanitise_label_component
 )
 
 
@@ -31,11 +31,13 @@ def owner_label_filter(*, run_id: str,
     """
     clauses = [
         "labels.{}={}".format(OWNER_LABEL_KEY, OWNER_LABEL_VALUE),
-        "labels.{}={}".format(RUN_ID_LABEL_KEY, run_id),
+        "labels.{}={}".format(RUN_ID_LABEL_KEY,
+                              sanitise_label_component(value=run_id)),
     ]
     if resource_name is not None:
-        clauses.append("labels.{}={}".format(RESOURCE_NAME_LABEL_KEY,
-                                             resource_name))
+        clauses.append("labels.{}={}".format(
+            RESOURCE_NAME_LABEL_KEY,
+            sanitise_label_component(value=resource_name)))
     rtnval = " AND ".join(clauses)
     return rtnval
 
@@ -71,5 +73,9 @@ def belongs_to_run(*, labels: Optional[Dict[str, str]],
     if labels.get(OWNER_LABEL_KEY, None) != OWNER_LABEL_VALUE:
         rtnval = False
         return rtnval
-    rtnval = labels.get(RUN_ID_LABEL_KEY, None) == run_id
+    # MYT-414: the label holds the sanitised run id (labels allow only
+    # [a-z0-9_-]); compare against both spellings.
+    found = labels.get(RUN_ID_LABEL_KEY, None)
+    rtnval = found is not None and found in (
+        run_id, sanitise_label_component(value=run_id))
     return rtnval

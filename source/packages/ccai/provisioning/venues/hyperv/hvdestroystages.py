@@ -11,15 +11,20 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
+
 
 from ccai.provisioning.venues.hyperv.hvhostconfig import HvHostConfig
 from ccai.provisioning.venues.hyperv.hvnotestranslator import (
     HvNotesTranslator
 )
 from ccai.provisioning.venues.hyperv.hvresolver import HvResolver
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.hyperv.hvapplystages import (
+    render_join_hostname
+)
 from ccai.provisioning.venues.vpncleanup import (
-    deregister_devices_by_hostname
+    delete_vpn_device, deregister_devices_by_hostname
 )
 
 
@@ -76,29 +81,19 @@ class HvDestroyStages:
 
             :returns: ``None``.
         """
-        if created_networks is not None:
-            owned_networks = set(created_networks)
-        else:
-            owned_networks = set()
+        owned_networks = set(created_networks or [])
+        owned_volumes = set(created_volumes or [])
+        # D42 P3: every step runs; failures are collected and raised as one
+        # ProvisioningDestroyError after the sweep.
+        sweep = DestroySweep(venue_name="hyperv")
 
-        if created_volumes is not None:
-            owned_volumes = set(created_volumes)
-        else:
-            owned_volumes = set()
         owned_vm_names: List[str] = []
         for vm in self._client.vms.list_vms(aspects=aspects):
             if self._notes.owned_by(notes_str=vm.notes, run_id=run_id):
                 owned_vm_names.append(vm.name)
 
         for vm_name in owned_vm_names:
-            self._client.vms.stop_vm(name=vm_name, force=True,
-                                     aspects=aspects)
-            self._client.vms.remove_vm(name=vm_name, aspects=aspects)
-
-            boot_vhdx = self._resolver._join(
-                root=self._host_config.vhd_root,
-                leaf="{}-boot.vhdx".format(vm_name))
-            self._client.vhdx.delete_vhdx(path=boot_vhdx, aspects=aspects)
+            self._remove_vm(vm_name=vm_name, sweep=sweep, aspects=aspects)
 
         if spec is not None:
             for vol in spec.volumes:
@@ -109,24 +104,19 @@ class HvDestroyStages:
                 data_vhdx = self._resolver._join(
                     root=self._host_config.vhd_root,
                     leaf="{}-data.vhdx".format(vol.name))
-                self._client.vhdx.delete_vhdx(path=data_vhdx,
-                                              aspects=aspects)
+                sweep.run(step="volume {}".format(vol.name),
+                          func=lambda path=data_vhdx:
+                          self._client.vhdx.delete_vhdx(path=path,
+                                                        aspects=aspects))
 
         # De-register VPN devices durably: each VPN-joined instance joins the
-        # tailnet under the hostname apply rendered for it (its vpn_join
-        # hostname_template), recomputable from the spec here, and the real
-        # device ids are resolved from the control plane.  The apply-process
-        # vpn_records never populated a device id and are empty on a fresh
-        # destroy.
-        if spec is not None:
-            vpn_hostnames = [
-                inst.vpn_join.hostname_template
-                for inst in spec.instances
-                if inst.vpn_join is not None
-            ]
-            deregister_devices_by_hostname(
-                vpn_control_plane=vpn_control_plane,
-                hostnames=vpn_hostnames, aspects=aspects)
+        # tailnet under the hostname apply rendered from its vpn_join
+        # hostname_template (MYT-418/595), recomputable from the spec here;
+        # device ids recorded in this process are removed too.
+        self._deregister_vpn(spec=spec, run_id=run_id,
+                             vpn_records=vpn_records,
+                             vpn_control_plane=vpn_control_plane,
+                             sweep=sweep, aspects=aspects)
 
         if spec is not None:
             for net in spec.networks:
@@ -136,6 +126,92 @@ class HvDestroyStages:
                 # destroyed out from under unrelated VMs.
                 if net.name not in owned_networks:
                     continue
-                self._client.switches.remove_switch(name=net.name,
-                                                    aspects=aspects)
+                sweep.run(step="switch {}".format(net.name),
+                          func=lambda name=net.name:
+                          self._client.switches.remove_switch(
+                              name=name, aspects=aspects))
+
+        sweep.raise_if_failed()
+        return
+
+    def _remove_vm(self, *, vm_name: str, sweep: DestroySweep,
+                   aspects: Any) -> None:
+        """
+            Stop and remove one VM, then delete its boot VHDX.
+
+            :param vm_name: The VM name.
+            :param sweep: The DestroySweep collecting failures.
+            :param aspects: The AspectsRunner.
+
+            :returns: ``None``.
+        """
+        def _stop_and_remove() -> bool:
+            self._client.vms.stop_vm(name=vm_name, force=True,
+                                     aspects=aspects)
+            self._client.vms.remove_vm(name=vm_name, aspects=aspects)
+            rtnval = True
+            return rtnval
+
+        removed = sweep.run(step="vm {}".format(vm_name),
+                            func=_stop_and_remove)
+        if removed is not True:
+            # The boot disk is still in use by the VM; leave it.
+            return
+        boot_vhdx = self._resolver._join(
+            root=self._host_config.vhd_root,
+            leaf="{}-boot.vhdx".format(vm_name))
+        sweep.run(step="boot vhdx {}".format(vm_name),
+                  func=lambda: self._client.vhdx.delete_vhdx(
+                      path=boot_vhdx, aspects=aspects))
+        return
+
+    def _deregister_vpn(self, *, spec: Any, run_id: str,
+                        vpn_records: List[Dict[str, Any]],
+                        vpn_control_plane: Any, sweep: DestroySweep,
+                        aspects: Any) -> None:
+        """
+            De-register the run's VPN devices by rendered hostname, plus any
+            device ids recorded in this process.
+
+            :param spec: The HypervSpec (or None).
+            :param run_id: The provisioning run identifier.
+            :param vpn_records: VPN device records recorded by apply.
+            :param vpn_control_plane: Optional IVPNControlPlane impl.
+            :param sweep: The DestroySweep collecting failures.
+            :param aspects: The AspectsRunner.
+
+            :returns: ``None``.
+        """
+        if vpn_control_plane is None:
+            return
+        hostnames: List[str] = []
+        if spec is not None:
+            for index, inst in enumerate(spec.instances):
+                if inst.vpn_join is None:
+                    continue
+                hostnames.append(render_join_hostname(
+                    instance=inst, index=index, run_id=run_id))
+                # D42 P1: runs applied before MYT-418 joined under the raw
+                # template text; their devices are matched too.
+                legacy = inst.vpn_join.hostname_template
+                if legacy not in hostnames:
+                    hostnames.append(legacy)
+        for record in vpn_records:
+            hostname: Optional[str] = record.get("vpn_hostname", None)
+            if hostname is not None and hostname not in hostnames:
+                hostnames.append(hostname)
+        deleted = sweep.run(
+            step="vpn devices",
+            func=lambda: deregister_devices_by_hostname(
+                vpn_control_plane=vpn_control_plane, hostnames=hostnames,
+                aspects=aspects))
+        already = set(deleted or [])
+        for record in vpn_records:
+            device_id = record.get("vpn_device_id", None)
+            if device_id is None or device_id in already:
+                continue
+            sweep.run(step="vpn device {}".format(device_id),
+                      func=lambda dev=device_id: delete_vpn_device(
+                          vpn_control_plane=vpn_control_plane,
+                          device_id=dev, aspects=aspects))
         return

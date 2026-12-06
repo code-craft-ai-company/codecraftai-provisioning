@@ -61,8 +61,35 @@ class BootstrapSecrets:
                                   value of ``PythonEnvironmentSpec.
                                   index_credential``) to the resolved
                                   :class:`IndexCredential`.
+        :param generated_secrets: Secrets a venue generated during apply
+                                  (for example a Windows admin password,
+                                  MYT-010), keyed ``<venue>/<instance>/
+                                  <purpose>``.  Handed to the operator once
+                                  through :meth:`take_generated_secrets`;
+                                  never persisted.
     """
     index_credentials: Dict[str, IndexCredential] = field(default_factory=dict)
+    generated_secrets: Dict[str, str] = field(default_factory=dict)
+
+    def record_generated_secret(self, *, key: str, value: str) -> None:
+        """
+            Record a secret a venue generated for the operator.
+
+            :param key: ``<venue>/<instance>/<purpose>``.
+            :param value: The secret.
+        """
+        self.generated_secrets[key] = value
+        return
+
+    def take_generated_secrets(self) -> Dict[str, str]:
+        """
+            Return the generated secrets and forget them (delivered once).
+
+            :returns: Map of key to secret.
+        """
+        rtnval = dict(self.generated_secrets)
+        self.generated_secrets.clear()
+        return rtnval
 
     def credential_for(self, *, spec: Any) -> Optional[IndexCredential]:
         """
@@ -82,8 +109,10 @@ class BootstrapSecrets:
         return rtnval
 
     def __repr__(self) -> str:
-        rtnval = "BootstrapSecrets(index_credentials={})".format(
-            sorted(self.index_credentials.keys())
+        rtnval = ("BootstrapSecrets(index_credentials={}, "
+                  "generated_secrets={})").format(
+            sorted(self.index_credentials.keys()),
+            sorted(self.generated_secrets.keys()),
         )
         return rtnval
 

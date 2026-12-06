@@ -56,6 +56,11 @@ from ccai.provisioning.venues.hetzner.hetznerresolver import (
     HetznerResolver
 )
 from ccai.provisioning.venues.hetzner.hetznerspec import HetznerSpec
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
 
 
 # Shared-FS kinds Hetzner Cloud cannot realise.
@@ -212,6 +217,38 @@ class HetznerCloudProvisioner(CloudProvisioner):
                     "error": "Server type not resolvable: {}".format(xcpt),
                 })
 
+        # Firewall rules Hetzner cannot express (MYT-592): icmpv6 and
+        # security-group peers.
+        for sg in spec.security_groups:
+            for problem in HetznerApplyStages.firewall_rule_errors(sg=sg):
+                errors.append({"resource": sg.name, "error": problem})
+
+        # Every subnet needs a resolvable network zone (MYT-162).
+        for subnet in spec.subnets:
+            try:
+                HetznerApplyStages.network_zone_for(
+                    zone=subnet.zone, location=self._location_config.location)
+            except HetznerValidationError as xcpt:
+                errors.append({"resource": subnet.name, "error": str(xcpt)})
+
+        # Features the venue cannot honour (D42 P4) and joins it cannot
+        # bootstrap (Twingate, D42 MYT-076/588).
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name=self.VENUE_NAME))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name=self.VENUE_NAME))
+
+        # A vpn_join needs a control plane to mint its auth key (MYT-081).
+        if self._vpn_control_plane is None:
+            for instance in spec.instances:
+                if instance.vpn_join is not None:
+                    errors.append({
+                        "resource": instance.name,
+                        "error": ("vpn_join declared but no VPN control plane "
+                                  "is configured to mint its auth key."),
+                    })
+
         # Label round-trip rules on every declared resource.
         for resource_name, label_lists in self._all_tag_sets(spec=spec):
             for tag_list in label_lists:
@@ -293,7 +330,8 @@ class HetznerCloudProvisioner(CloudProvisioner):
 
         network_firewall_state = stages.apply_network_and_firewall(
             spec=self._spec, run_id=run_id, aspects=aspects,
-            created=created, skipped=skipped)
+            created=created, skipped=skipped,
+            location=self._location_config.location)
         stages.apply_servers_and_volumes(
             spec=self._spec, run_id=run_id, aspects=aspects,
             authkey_for=authkey_for, created=created, updated=updated,
@@ -384,28 +422,19 @@ class HetznerCloudProvisioner(CloudProvisioner):
     def _mint_authkeys(self, *, spec: HetznerSpec,
                        aspects: Any) -> Dict[str, str]:
         """
-            Mint a VPN auth-key for each vpn_join-bearing instance.
-
-            When no control plane is configured a deterministic placeholder
-            is used so tests can assert the cloud-init rendering path.
+            Mint a VPN auth-key for each vpn_join-bearing instance through
+            ``IVPNControlPlane.mint_authkey`` (MYT-081).
 
             :param spec: The HetznerSpec.
             :param aspects: ProvisioningAspects.
 
             :returns: Map of instance-name -> minted auth-key string.
+
+            :raises: see :func:`mint_vpn_authkeys` (no placeholder fallback).
         """
-        out: Dict[str, str] = {}
-        for instance in spec.instances:
-            if instance.vpn_join is None:
-                continue
-            authkey = "placeholder-authkey"
-            if self._vpn_control_plane is not None:
-                minted = getattr(self._vpn_control_plane,
-                                 "minted_authkey", None)
-                if minted is not None and len(str(minted)) > 0:
-                    authkey = str(minted)
-            out[instance.name] = authkey
-        rtnval = out
+        rtnval = mint_vpn_authkeys(instances=spec.instances,
+                                   vpn_control_plane=self._vpn_control_plane,
+                                   aspects=aspects)
         return rtnval
 
     def _instance_location(self, *, instance: Any) -> str:
@@ -447,16 +476,15 @@ class HetznerCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (required).
 
             :param aspects: ProvisioningAspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects carry no run id.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "hetzner-{}".format(self._venue.name)
+        # D42 P6: no constant per-venue fallback (every run on the venue
+        # would share, and destroy, the same resources).
+        rtnval = require_runid(aspects=aspects, venue_name=self._venue.name)
         return rtnval

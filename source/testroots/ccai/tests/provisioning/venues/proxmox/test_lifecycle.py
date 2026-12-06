@@ -62,18 +62,18 @@ def _provisioner(*, venue, spec, client=None, vpn_control_plane=None,
 
 def test_plan_all_create_then_reapply_is_skip(venue, aspects):
     """
-        First plan emits CREATE for every resource; after apply a re-plan
-        emits SKIP for the network and VM.
+        First plan emits CREATE for the VM and SKIP for the pre-provisioned
+        bridge (D42, MYT-601); after apply a re-plan emits SKIP for the
+        network and VM.
     """
     client = MockProxmoxClient()
     provisioner = _provisioner(venue=venue, spec=basic_spec(),
                                client=client)
 
     first_plan = provisioner.plan(aspects=aspects)
-    creates = [a for a in first_plan.actions
-               if a.intent == PlannedActionIntent.CREATE.value]
-    assert len(creates) == len(first_plan.actions)
-    assert len(creates) >= 2
+    by_kind = {a.resource_kind: a.intent for a in first_plan.actions}
+    assert by_kind["network"] == PlannedActionIntent.SKIP.value
+    assert by_kind["instance"] == PlannedActionIntent.CREATE.value
 
     provisioner.apply(aspects=aspects)
 
@@ -85,7 +85,8 @@ def test_plan_all_create_then_reapply_is_skip(venue, aspects):
 
 def test_apply_creates_network_and_vm(venue, aspects, tmp_path):
     """
-        Apply realises the bridge, clones the VM, attaches the disk, and
+        Apply uses the pre-provisioned bridge (reported as skipped, never
+        created: D42, MYT-601), clones the VM, attaches the disk, and
         powers the VM on.
     """
     client = MockProxmoxClient()
@@ -94,10 +95,11 @@ def test_apply_creates_network_and_vm(venue, aspects, tmp_path):
     result = provisioner.apply(aspects=aspects)
 
     kinds = sorted(r.kind for r in result.created)
-    assert "network" in kinds
+    assert "network" not in kinds
+    assert "vmbr-test" in result.skipped
     assert "instance" in kinds
     assert client.clone_vm_calls == 1
-    assert client.create_bridge_calls == 1
+    assert client.create_bridge_calls == 0
     assert client.attach_disk_calls == 1
 
     vms = client.all_vms()
@@ -108,9 +110,9 @@ def test_apply_creates_network_and_vm(venue, aspects, tmp_path):
 
 def test_apply_with_vpn_join_carries_cloud_init(venue, aspects, tmp_path):
     """
-        Apply with a VPNJoinSpec renders the cloud-init snippet, uploads it
-        as a Proxmox snippet, sets the VM cicustom reference, and records
-        the VPN device for destroy.
+        Apply with a VPNJoinSpec renders the cloud-init user-data into a
+        NoCloud seed ISO, uploads it as ``iso`` content, attaches it as a
+        CD (D42, NEW-C3), and records the VPN device for destroy.
     """
     client = MockProxmoxClient()
     vpn = RecordingVpnControlPlane()
@@ -124,16 +126,16 @@ def test_apply_with_vpn_join_carries_cloud_init(venue, aspects, tmp_path):
     assert len(records) == 1
     assert records[0]["vpn_provider"] == "tailscale"
 
-    # A snippet was uploaded and referenced on the VM cicustom slot.
-    assert client.upload_snippet_calls == 1
-    assert len(client.snippets_state) == 1
-    snippet_body = list(client.snippets_state.values())[0]
-    assert snippet_body.startswith("#cloud-config")
+    # A seed ISO was uploaded as iso content and attached as a CD.
+    assert client.upload_snippet_calls == 0
+    assert len(client.iso_state["local"]) == 1
+    iso_name, iso_image = list(client.iso_state["local"].items())[0]
+    assert b"#cloud-config" in iso_image
+    assert b"CD001" in iso_image
 
     vmid = list(client.vms_state.keys())[0]
-    cicustom = client.vms_state[vmid].get("cicustom", None)
-    assert cicustom is not None
-    assert cicustom.startswith("user=")
+    assert client.vm_config[vmid]["ide2"] == \
+        "local:iso/{},media=cdrom".format(iso_name)
     return
 
 

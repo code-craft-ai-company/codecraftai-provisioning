@@ -31,7 +31,9 @@ class VSphereVenueConfig:
                  template_folder: Optional[str] = None,
                  nsx_available: bool = False,
                  subnet_vlan_ids: Optional[Dict[str, int]] = None,
-                 default_tags: Optional[Dict[str, str]] = None) -> None:
+                 default_tags: Optional[Dict[str, str]] = None,
+                 subnet_port_groups: Optional[Dict[str, str]] = None,
+                 verify_tls: bool = True) -> None:
         """
             Construct a VSphereVenueConfig.
 
@@ -46,11 +48,22 @@ class VSphereVenueConfig:
                                     when no content-library item matches.
             :param nsx_available: True when NSX-T is present; gates
                                   CloudSecurityGroup / CloudLoadBalancer.
-            :param subnet_vlan_ids: Optional mapping ``subnet_name -> vlan_id``
-                                    used when realising distributed port
-                                    groups.
+            :param subnet_vlan_ids: Deprecated and unused: the venue no
+                                    longer creates distributed port groups
+                                    (restclient-vsphere 1.3 removed the
+                                    port-group API).  Accepted for
+                                    compatibility.
             :param default_tags: Optional flat dict of tag key/value pairs
                                   applied to every created resource.
+            :param subnet_port_groups: Optional mapping ``subnet_name ->
+                                       port group name`` naming the
+                                       pre-provisioned port group each
+                                       CloudSubnet attaches to.  A subnet
+                                       absent from the mapping uses a port
+                                       group named like the subnet.
+            :param verify_tls: Verify the vCenter TLS certificate (default
+                               ``True``).  Set ``False`` only for a lab
+                               vCenter with a self-signed certificate.
 
             :raises: ValueError
         """
@@ -77,6 +90,9 @@ class VSphereVenueConfig:
         self._nsx_available: bool = nsx_available
         self._subnet_vlan_ids: Dict[str, int] = effective_vlan_ids
         self._default_tags: Dict[str, str] = effective_default_tags
+        self._subnet_port_groups: Dict[str, str] = dict(
+            subnet_port_groups if subnet_port_groups is not None else {})
+        self._verify_tls: bool = verify_tls
         return
 
     @property
@@ -167,6 +183,38 @@ class VSphereVenueConfig:
             :returns: A defensive copy of the VLAN id mapping.
         """
         rtnval = dict(self._subnet_vlan_ids)
+        return rtnval
+
+    @property
+    def subnet_port_groups(self) -> Dict[str, str]:
+        """
+            Return the subnet-name to pre-provisioned port-group mapping.
+
+            :returns: A defensive copy of the mapping.
+        """
+        rtnval = dict(self._subnet_port_groups)
+        return rtnval
+
+    def port_group_for(self, *, subnet_name: str) -> str:
+        """
+            Return the pre-provisioned port group a subnet attaches to.
+
+            :param subnet_name: The CloudSubnet name.
+
+            :returns: The mapped port group name, or ``subnet_name`` when the
+                subnet is not mapped.
+        """
+        rtnval = self._subnet_port_groups.get(subnet_name, subnet_name)
+        return rtnval
+
+    @property
+    def verify_tls(self) -> bool:
+        """
+            Return whether the vCenter TLS certificate is verified.
+
+            :returns: ``True`` unless the lab opt-out was chosen.
+        """
+        rtnval = self._verify_tls
         return rtnval
 
     @property

@@ -36,6 +36,24 @@ from ccai.tests.provisioning.venues.equinix_metal._mockmetalclient import MockMe
 from ccai.tests.provisioning.venues.equinix_metal._specfactory import basic_spec
 
 
+class _MintingVpn:
+    """
+        Minimal IVPNControlPlane double that mints a deterministic key.
+    """
+
+    def mint_authkey(self, *, reusable: bool, ephemeral: bool, tags: list,
+                     ttl_seconds: int, aspects=None) -> str:
+        rtnval = "tskey-test"
+        return rtnval
+
+    def list_devices(self, *, aspects=None) -> list:
+        rtnval: list = []
+        return rtnval
+
+    def delete_device(self, *, device_id: str, aspects=None) -> None:
+        return
+
+
 def _fresh_provisioner(*, with_vpn: bool = False
                        ) -> EquinixMetalCloudProvisioner:
     """
@@ -51,9 +69,11 @@ def _fresh_provisioner(*, with_vpn: bool = False
     )
     project_config = MetalProjectConfig(project_id="proj-test", metro="sv")
     spec = basic_spec(with_vpn=with_vpn)
+    # MYT-081 (D42 P5): a vpn_join needs a control plane to mint its key.
     rtnval = EquinixMetalCloudProvisioner(
         venue=venue, credential=credential, project_config=project_config,
         spec=spec, client=MockMetalClient(project_id="proj-test"),
+        vpn_control_plane=_MintingVpn(),
     )
     return rtnval
 

@@ -19,6 +19,7 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
     PlannedActionIntent
 )
 from ccai.provisioning.model.cloud.provisioningplan import ProvisioningPlan
+from ccai.provisioning.venues.nebius.nebiusownership import run_key_name
 from ccai.provisioning.venues.nebius.nebiusspec import NebiusSpec
 
 
@@ -151,7 +152,8 @@ class NebiusPlanBuilder:
         for kp in spec.keypairs:
             found: Optional[Any] = None
             for key in existing_keys:
-                if key.name == kp.name:
+                if key.name == run_key_name(keypair_name=kp.name,
+                                            run_id=run_id):
                     found = key
                     break
             if found is None:

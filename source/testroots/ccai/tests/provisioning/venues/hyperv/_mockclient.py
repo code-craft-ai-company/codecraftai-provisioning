@@ -412,6 +412,38 @@ class _AdaptersGroup:
         return
 
 
+class _HostFilesGroup:
+    """
+        In-memory stand-in for the host-side file write the Hyper-V venue
+        needs for the cidata ISO (MYT-082).  codecraftai-interop-hyperv
+        1.3.0 does not offer it yet (upstream follow-up); the mock models
+        the follow-up primitive so the bootstrap path is exercised.
+    """
+
+    def __init__(self, *, store: "MockHypervClient") -> None:
+        """
+            Construct a _HostFilesGroup bound to the mock store.
+
+            :param store: The owning MockHypervClient.
+        """
+        self._store: "MockHypervClient" = store
+        return
+
+    def write_file(self, *, path: str, content: bytes,
+                   aspects: Any = None) -> None:
+        """
+            Write a file on the host.
+
+            :param path: The host path.
+            :param content: The file bytes.
+            :param aspects: Ignored AspectsRunner.
+
+            :returns: ``None``.
+        """
+        self._store.host_files[path] = content
+        return
+
+
 class MockHypervClient:
     """
         In-memory stand-in for :class:`HypervClient`.
@@ -430,6 +462,7 @@ class MockHypervClient:
         self.switches_state: Dict[str, HypervVirtualSwitch] = {}
         self.vms_state: Dict[str, HypervVm] = {}
         self.vhdx_state: Dict[str, HypervVhdxInfo] = {}
+        self.host_files: Dict[str, bytes] = {}
         self._counter: int = 0
 
         self.calls: Dict[str, int] = {
@@ -446,6 +479,7 @@ class MockHypervClient:
         self.vhdx: _VhdxGroup = _VhdxGroup(store=self)
         self.hardware: _HardwareGroup = _HardwareGroup(store=self)
         self.adapters: _AdaptersGroup = _AdaptersGroup(store=self)
+        self.host: _HostFilesGroup = _HostFilesGroup(store=self)
         return
 
     def next_id(self, *, prefix: str) -> str:

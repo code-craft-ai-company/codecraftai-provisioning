@@ -189,7 +189,9 @@ class HvCloudInitRenderer:
             cse = render_azure_cse(spec=vpn_join, authkey=vpn_authkey,
                                    rendered_hostname=host_name,
                                    image_family=image_family)
-            command = cse["settings"]["commandToExecute"]
+            # render_azure_cse keeps the command (it embeds the auth key)
+            # under protectedSettings (MYT-419).
+            command = cse["protectedSettings"]["commandToExecute"]
             lines.append(command)
 
         setup_complete = "\r\n".join(lines) + "\r\n"

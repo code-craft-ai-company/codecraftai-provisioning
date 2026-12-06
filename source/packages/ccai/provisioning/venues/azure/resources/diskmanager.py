@@ -13,6 +13,8 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.azure.azuretask import resolve_poller
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudstoragevolume import (
     CloudStorageVolume
 )
@@ -166,18 +168,23 @@ class DiskManager:
         return rtnval
 
     def destroy(self, *, resource_group: str,
-                run_id: str, aspects: Any) -> List[str]:
+                run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned managed disk in the ResourceGroup.
 
             :param resource_group: ResourceGroup name.
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the delete pollers).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed disk names.
         """
         client = self._compute()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="azure")
         try:
             listing = list(client.disks.list_by_resource_group(
                 resource_group_name=resource_group
@@ -197,17 +204,20 @@ class DiskManager:
                                   run_id=run_id):
                 continue
             disk_name = getattr(disk, "name", "")
-            try:
-                client.disks.begin_delete(
-                    resource_group_name=resource_group,
-                    disk_name=disk_name,
-                )
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, disk_name),
+                func=lambda disk_name=disk_name: resolve_poller(
+                    poller=client.disks.begin_delete(
+                        resource_group_name=resource_group,
+                        disk_name=disk_name,
+                    ),
+                    aspects=aspects,
+                    description="delete {} {}".format(self.KIND, disk_name)))
+            if done:
                 deleted.append(disk_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

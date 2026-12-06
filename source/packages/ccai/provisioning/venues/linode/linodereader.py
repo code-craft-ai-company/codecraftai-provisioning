@@ -12,11 +12,21 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, List, Optional
+import hashlib
 
+from typing import Any, Iterable, List, Optional
+
+from ccai.provisioning.venues.runscope import run_scoped_name
 from ccai.provisioning.venues.linode.linodetagtranslator import (
-    LinodeTagTranslator
+    RUN_ID_TAG_KEY, LinodeTagTranslator
 )
+
+
+#: Linode's tightest label limit (volumes and firewalls, MYT-596).
+LINODE_LABEL_MAX = 32
+
+#: Characters of the name hash kept when a long name must be truncated.
+_NAME_HASH_LENGTH = 4
 
 
 def _tags_of(*, obj: Any) -> List[str]:
@@ -42,9 +52,14 @@ class LinodeReader:
         Every ``find_*`` method enumerates the matching resource collection
         on the Linode REST client and matches ownership.  Instances,
         firewalls, and volumes carry the venue owner + run-id tags directly.
-        VPCs, SSH keys, and Object Storage buckets carry no tags on Linode, so
-        they are matched by the venue-scoped label
-        ``codecraftai-<run_id>-<name>`` instead.
+        VPCs carry the run-id marker in their ``description``.  SSH keys
+        carry no tags, so they are matched by their exact run-scoped label.
+
+        Labels are ``<name>-<token>`` where the token is a hash of the FULL
+        run id, at most 32 characters (MYT-596/597).  Resources created
+        before the rename are still found under their legacy label
+        ``codecraftai-<run_id>-<name>``, matched exactly, never by prefix
+        (D42 P1).
     """
 
     def __init__(self, *, client: Any, run_id: str,
@@ -114,68 +129,129 @@ class LinodeReader:
         rtnval = out
         return rtnval
 
-    def _owned_vpc_prefix(self) -> str:
+    @staticmethod
+    def label_for_run(*, run_id: str, name: str) -> str:
         """
-            Return the venue-scoped label prefix for this run's VPCs.
+            Build the run-scoped Linode label of a resource.
 
-            :returns: The ``codecraftai-<run_id>-`` prefix string.
+            ``<name>-<token>`` with the token derived from the full run id;
+            a name too long for 32 characters is truncated and suffixed with
+            a short hash of the full name so two long names stay distinct.
+
+            :param run_id: The run identifier.
+            :param name: The neutral resource name.
+
+            :returns: The label (at most 32 characters).
         """
-        rtnval = "codecraftai-{}-".format(self._run_id)
+        base = name
+        room = LINODE_LABEL_MAX - 9
+        if len(base) > room:
+            digest = hashlib.sha256(name.encode("utf-8")).hexdigest()
+            base = "{}{}".format(
+                name[:room - _NAME_HASH_LENGTH].rstrip("-_."),
+                digest[:_NAME_HASH_LENGTH])
+        rtnval = run_scoped_name(base=base, run_id=run_id,
+                                 max_length=LINODE_LABEL_MAX)
         return rtnval
 
-    def owned_prefix(self) -> str:
+    def label_for(self, *, name: str) -> str:
         """
-            Return the venue-scoped label prefix for this run.
+            Return this run's label for a resource name.
 
-            Exposed because inventory recovers the neutral name of untagged
-            kinds by stripping this prefix from their label.
+            :param name: The neutral resource name.
 
-            :returns: The ``codecraftai-<run_id>-`` prefix string.
+            :returns: The run-scoped label.
         """
-        rtnval = self._owned_vpc_prefix()
+        rtnval = self.label_for_run(run_id=self._run_id, name=name)
         return rtnval
 
-    def owned_vpcs(self) -> List[Any]:
+    def legacy_label_for(self, *, name: str) -> str:
         """
-            Return every VPC owned by the run, matched by label prefix.
+            Return the pre-1.4 label of a resource name (D42 P1).
 
-            Linode VPCs carry no tags, so tag-based ``all_owned`` cannot find
-            them; ownership is the ``codecraftai-<run_id>-`` label prefix that
-            apply assigns.
+            :param name: The neutral resource name.
+
+            :returns: ``codecraftai-<run_id>-<name>``.
+        """
+        rtnval = "codecraftai-{}-{}".format(self._run_id, name)
+        return rtnval
+
+    def vpc_marker(self) -> str:
+        """
+            Return the run-id marker apply writes into a VPC description.
+
+            :returns: ``ccai:owner=<run_id>``.
+        """
+        rtnval = "{}={}".format(RUN_ID_TAG_KEY, self._run_id)
+        return rtnval
+
+    def owned_vpcs(self, *, names: Optional[Iterable[str]] = None
+                   ) -> List[Any]:
+        """
+            Return every VPC owned by the run.
+
+            A VPC is this run's when its description carries the run-id
+            marker, or when its label is the exact (current or legacy) label
+            of one of ``names``.  A label prefix is never enough: run ``ci``
+            must not match run ``ci-2`` (MYT-597).
+
+            :param names: Optional neutral network names from the spec.
 
             :returns: The list of owned VPC SDK objects.
         """
-        prefix = self._owned_vpc_prefix()
+        labels = set()
+        for name in (names or []):
+            labels.add(self.label_for(name=name))
+            labels.add(self.legacy_label_for(name=name))
+        marker = self.vpc_marker()
         out: List[Any] = []
         for vpc in self._client.vpcs():
-            vpc_label = getattr(vpc, "label", None)
-            if vpc_label is not None and vpc_label.startswith(prefix):
+            if getattr(vpc, "description", None) == marker \
+                    or getattr(vpc, "label", None) in labels:
                 out.append(vpc)
         rtnval = out
         return rtnval
 
+    def name_of_vpc(self, *, vpc: Any,
+                    names: Optional[Iterable[str]] = None) -> str:
+        """
+            Recover the neutral network name of an owned VPC.
+
+            :param vpc: An owned VPC SDK object.
+            :param names: Optional neutral network names from the spec.
+
+            :returns: The neutral name, or the VPC label when no spec name
+                maps to it.
+        """
+        label = getattr(vpc, "label", "")
+        for name in (names or []):
+            if label in (self.label_for(name=name),
+                         self.legacy_label_for(name=name)):
+                rtnval = name
+                return rtnval
+        rtnval = str(label)
+        return rtnval
+
     def find_vpc(self, *, name: str) -> Optional[Any]:
         """
-            Find an owned VPC by name.
-
-            Linode VPCs do not carry tags, so ownership is matched by the
-            venue-scoped label ``codecraftai-<run_id>-<name>`` — the same
-            convention apply uses when creating them.
+            Find an owned VPC by name (current or legacy exact label).
 
             :param name: Neutral network name.
 
             :returns: The VPC SDK object, or None.
         """
-        target_label = "codecraftai-{}-{}".format(self._run_id, name)
+        targets = (self.label_for(name=name), self.legacy_label_for(name=name))
         for vpc in self._client.vpcs():
             vpc_label = getattr(vpc, "label", None)
-            if vpc_label == target_label:
+            if vpc_label in targets:
                 rtnval: Optional[Any] = vpc
                 return rtnval
         rtnval = None
         return rtnval
 
-    def find_subnet(self, *, name: str) -> Optional[Any]:
+    def find_subnet(self, *, name: str,
+                    network_names: Optional[Iterable[str]] = None
+                    ) -> Optional[Any]:
         """
             Find an owned VPC subnet by name.
 
@@ -183,10 +259,11 @@ class LinodeReader:
             (which is not run-scoped) cannot collide with another run's VPC.
 
             :param name: Neutral subnet name.
+            :param network_names: Optional spec network names (legacy VPCs).
 
             :returns: The subnet SDK object, or None.
         """
-        for vpc in self.owned_vpcs():
+        for vpc in self.owned_vpcs(names=network_names):
             subnets = getattr(vpc, "subnets", None)
             if subnets is None:
                 continue
@@ -214,17 +291,17 @@ class LinodeReader:
         """
             Find an account SSH key by label.
 
-            SSH keys do not carry tags; they are matched by the venue-scoped
-            label ``codecraftai-<run_id>-<name>``.
+            SSH keys do not carry tags; they are matched by their exact
+            run-scoped (or legacy) label.
 
             :param name: Neutral keypair name.
 
             :returns: The SSH key SDK object, or None.
         """
-        target_label = "codecraftai-{}-{}".format(self._run_id, name)
+        targets = (self.label_for(name=name), self.legacy_label_for(name=name))
         for key in self._client.profile.ssh_keys():
             key_label = getattr(key, "label", None)
-            if key_label == target_label:
+            if key_label in targets:
                 rtnval: Optional[Any] = key
                 return rtnval
         rtnval = None
@@ -299,20 +376,39 @@ class LinodeReader:
 
             :returns: The record SDK object, or None.
         """
+        records = self.find_dns_records(zone=zone, name=name)
+        rtnval: Optional[Any] = records[0] if len(records) > 0 else None
+        return rtnval
+
+    def find_dns_records(self, *, zone: str, name: str,
+                         record_type: Optional[str] = None) -> List[Any]:
+        """
+            Find every DNS record of a zone with a record name (and type).
+
+            ``LinodeDomain.records`` is a method that lists the zone's
+            records (MYT-087).
+
+            :param zone: The DNS zone name.
+            :param name: The record name.
+            :param record_type: Optional record type filter.
+
+            :returns: The matching record SDK objects (possibly empty).
+        """
+        out: List[Any] = []
         domain = self.find_domain(zone=zone)
         if domain is None:
-            rtnval: Optional[Any] = None
-            return rtnval
-        records = getattr(domain, "records", None)
-        if records is None:
-            rtnval = None
-            return rtnval
-        for record in records:
-            record_name = getattr(record, "name", None)
-            if record_name == name:
-                rtnval = record
-                return rtnval
-        rtnval = None
+            return out
+        for record in domain.records():
+            if getattr(record, "name", None) != name:
+                continue
+            if record_type is not None:
+                live_type = getattr(record, "type", None)
+                if live_type is None:
+                    live_type = getattr(record, "record_type", None)
+                if live_type is not None and live_type != record_type:
+                    continue
+            out.append(record)
+        rtnval = out
         return rtnval
 
     @property

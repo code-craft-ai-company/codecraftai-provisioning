@@ -14,6 +14,9 @@ __credits__ = []
 from ccai import testbase
 
 from ccai.tests.provisioning.venues.gcp.factories import create_gcp_make_provisioner
+from ccai.tests.provisioning.venues._vpncontrolplanedouble import (
+    RecordingVPNControlPlane
+)
 
 
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
@@ -105,7 +108,9 @@ def test_apply_with_vpn_join_injects_user_data(make_provisioner,
     """
         Instances with vpn_join carry cloud-init in metadata user-data.
     """
-    provisioner, fakes = make_provisioner(spec=basic_spec(with_vpn=True))
+    provisioner, fakes = make_provisioner(
+        spec=basic_spec(with_vpn=True),
+        vpn_control_plane=RecordingVPNControlPlane())
     provisioner.apply(aspects=aspects)
 
     instances = fakes["compute"]["instances"].list()
@@ -254,7 +259,7 @@ def test_preemption_fail_uses_standard(make_provisioner, aspects) -> None:
     for entry in fakes["compute"]["instances"].list():
         scheduling = entry.scheduling
         assert scheduling.get("preemptible", False) is False
-        assert scheduling.get("provisioning_model", "") == "STANDARD"
+        assert scheduling.get("provisioningModel", "") == "STANDARD"
     return
 
 
@@ -269,32 +274,8 @@ def test_preemption_reacquire_uses_spot(make_provisioner, aspects) -> None:
     for entry in fakes["compute"]["instances"].list():
         scheduling = entry.scheduling
         assert scheduling.get("preemptible", False) is True
-        assert scheduling.get("provisioning_model", "") == "SPOT"
+        assert scheduling.get("provisioningModel", "") == "SPOT"
     return
-
-
-class _RecordingVPN:
-    """
-        Minimal mock IVPNControlPlane recording delete_device calls.
-    """
-
-    def __init__(self) -> None:
-        """
-            Construct.
-        """
-        self.deleted_ids: list = []
-        self.minted_authkey: str = "tskey-test"
-        return
-
-    def delete_device(self, *, device_id: str, aspects) -> None:
-        """
-            Record the deletion.
-
-            :param device_id: Device id removed.
-            :param aspects: Aspects.
-        """
-        self.deleted_ids.append(device_id)
-        return
 
 
 @testbase.attach.parameter(create_gcp_make_provisioner, identifier="make_provisioner")
@@ -304,7 +285,7 @@ def test_destroy_calls_vpn_delete_device(make_provisioner, aspects,
         When vpn_join was set and a device id recorded, destroy invokes
         the control plane delete_device (Tailscale device cleanup).
     """
-    vpn = _RecordingVPN()
+    vpn = RecordingVPNControlPlane()
     provisioner, _ = make_provisioner(spec=basic_spec(with_vpn=True),
                                       vpn_control_plane=vpn)
     provisioner.apply(aspects=aspects)

@@ -11,10 +11,11 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from ccai.restclient.aws.awserror import ClientError
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.aws.awsboto3sessionfactory import (
     AwsBoto3SessionFactory
 )
@@ -110,12 +111,15 @@ class PlacementGroupManager:
         rtnval = aws_name
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned placement group for the run.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of deleted group names.
         """
@@ -125,19 +129,18 @@ class PlacementGroupManager:
              "Values": ["codecraftai-provisioning"]},
             {"Name": "tag:ccai:owner", "Values": [run_id]},
         ]
-        try:
-            response = client.describe_placement_groups(Filters=owner_only)
-        except Exception:
-            response = {"PlacementGroups": []}
+        local_sweep = sweep if sweep is not None else DestroySweep(venue_name="aws")
+        response = client.describe_placement_groups(Filters=owner_only)
         deleted: List[str] = []
         for group in response.get("PlacementGroups", []):
             gname = group.get("GroupName", "")
-            try:
-                client.delete_placement_group(GroupName=gname)
+            done = local_sweep.attempt(
+                step="placement group {}".format(gname),
+                func=lambda gname=gname: client.delete_placement_group(
+                    GroupName=gname))
+            if done:
                 deleted.append(gname)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval

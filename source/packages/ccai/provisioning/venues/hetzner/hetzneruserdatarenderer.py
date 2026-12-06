@@ -12,12 +12,13 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Optional
+from typing import Any, Dict, Optional
 
 from ccai.provisioning.cloudinit.bootstraprenderer import (
     render_instance_user_data
 )
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
+from ccai.provisioning.model.vpn.hostnametemplate import render_hostname
 
 
 class HetznerUserDataRenderer:
@@ -30,6 +31,34 @@ class HetznerUserDataRenderer:
         ``write_files`` / ``runcmd`` fragment and merges it with any raw
         ``user_data_script`` declared on the instance.
     """
+
+    @classmethod
+    def render_join_hostname(cls, *, instance: CloudInstance, index: int,
+                             run_id: str) -> str:
+        """
+            Render the VPN join hostname of an instance from its
+            ``vpn_join.hostname_template``.
+
+            Documented template tokens: ``{name}`` (the instance name),
+            ``{instance_name}`` (alias of ``{name}``), ``{index}`` (the
+            instance's position in the spec) and ``{run_id}``.  The same
+            rendering is used at apply (cloud-init) and at destroy (VPN
+            device de-registration by hostname).
+
+            :param instance: The neutral CloudInstance (with ``vpn_join``).
+            :param index: The instance's position in ``spec.instances``.
+            :param run_id: The provisioning run identifier.
+
+            :returns: The rendered, DNS-normalised hostname.
+
+            :raises: SchemaSemanticError on an unknown token or bad output.
+        """
+        context: Dict[str, Any] = {"name": instance.name,
+                                   "instance_name": instance.name,
+                                   "index": index, "run_id": run_id}
+        rtnval = render_hostname(
+            template=instance.vpn_join.hostname_template, context=context)
+        return rtnval
 
     @classmethod
     def render(cls, *, instance: CloudInstance,

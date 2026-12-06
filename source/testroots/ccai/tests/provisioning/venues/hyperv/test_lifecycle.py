@@ -27,6 +27,19 @@ from ccai.provisioning.venues.hyperv.hverrors import (
 )
 
 from ccai.tests.provisioning.venues.hyperv import _specfactory
+from ccai.provisioning.venues.hyperv.hvnotestranslator import (
+    HvNotesTranslator
+)
+
+
+def _run_marker(*, run_id: str = "hvrun01") -> str:
+    """
+        Return the Notes envelope marking a VM as the run's own (MYT-417:
+        only an owned VM is reconciled in place).
+    """
+    rtnval = HvNotesTranslator().encode(neutral_tags=None, run_id=run_id)
+    return rtnval
+
 
 
 def _provisioner(*, venue, client, host_config, spec, vpn_control_plane=None):
@@ -133,10 +146,11 @@ def test_apply_realises_hardware_drift_in_place(venue, client, host_config,
         apply over a host carrying a processor/memory-drifted VM realises
         the resize in place via Set-VMProcessor / Set-VMMemory; the
         result carries the VM in ``updated``.
+        The seeded VM carries the run's ownership marker (MYT-417, D42 P2).
     """
     spec = _specfactory.make_basic_spec()
     client.seed_vm(name="vm-app", processor_count=99,
-                   memory_startup_bytes=2147483648)
+                   memory_startup_bytes=2147483648, notes=_run_marker())
     provisioner = _provisioner(venue=venue, client=client,
                                host_config=host_config, spec=spec)
 
@@ -161,10 +175,11 @@ def test_replan_after_resize_emits_skip(venue, client, host_config,
     """
         A second apply after an in-place resize emits SKIP for the VM —
         idempotence is preserved.
+        The seeded VM carries the run's ownership marker (MYT-417, D42 P2).
     """
     spec = _specfactory.make_basic_spec()
     client.seed_vm(name="vm-app", processor_count=99,
-                   memory_startup_bytes=2147483648)
+                   memory_startup_bytes=2147483648, notes=_run_marker())
     provisioner = _provisioner(venue=venue, client=client,
                                host_config=host_config, spec=spec)
 

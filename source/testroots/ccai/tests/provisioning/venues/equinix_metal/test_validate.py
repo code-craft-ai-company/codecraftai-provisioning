@@ -60,9 +60,11 @@ def _provisioner(*, venue, credential, project_config, spec, mock_client):
 def test_validate_happy_path(venue, credential, project_config,
                              mock_client) -> None:
     """
-        A baseline bare-metal spec validates with ok=True.
+        A baseline bare-metal spec validates with ok=True.  The spec declares
+        no VLAN network / IP-reservation subnet: the venue rejects those
+        (MYT-413, D42 P4).
     """
-    spec = basic_spec()
+    spec = basic_spec(with_network=False)
     provisioner = _provisioner(
         venue=venue, credential=credential, project_config=project_config,
         spec=spec, mock_client=mock_client,
@@ -194,8 +196,9 @@ def test_validate_security_group_is_warning_not_error(
     """
         A CloudSecurityGroup produces a warning, not a hard error — bare
         metal records it in tags but cannot realise a cloud security group.
+        (No network / subnet: those are rejected, MYT-413.)
     """
-    spec = basic_spec()
+    spec = basic_spec(with_network=False)
     spec.security_groups.append(
         CloudSecurityGroup(name="sg-a", network="net-a")
     )
@@ -206,4 +209,25 @@ def test_validate_security_group_is_warning_not_error(
     result = provisioner.validate(aspects=None)
     assert result.ok is True
     assert len(result.warnings) == 1
+    return
+
+
+@testbase.attach.parameter(create_equinix_metal_mock_client, identifier="mock_client")
+def test_validate_rejects_vlan_network_and_ip_reservation(
+        venue, credential, project_config, mock_client) -> None:
+    """
+        MYT-413 (D42 P4): a declared network (VLAN) or subnet (IP
+        reservation) is rejected with a message naming both, because the
+        venue can attach neither to a device.
+    """
+    spec = basic_spec()
+    provisioner = _provisioner(
+        venue=venue, credential=credential, project_config=project_config,
+        spec=spec, mock_client=mock_client,
+    )
+    with testbase.raises(MetalValidationError) as excinfo:
+        provisioner.validate(aspects=None)
+    message = str(excinfo.value)
+    assert "net-a" in message and "VLAN" in message
+    assert "sub-a" in message and "IP reservation" in message
     return

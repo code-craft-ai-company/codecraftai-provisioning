@@ -29,6 +29,8 @@ from ccai.provisioning.venues.vultr.vultrtagtranslator import (
 
 
 _INVENTORY_ENDPOINTS = [
+    ("network", "/vpcs", "vpcs"),
+    # VPCs a run created through VPC 2.0 in earlier releases (D42 P1).
     ("network", "/vpc2", "vpcs"),
     ("sg", "/firewalls", "firewall_groups"),
     ("keypair", "/ssh-keys", "ssh_keys"),

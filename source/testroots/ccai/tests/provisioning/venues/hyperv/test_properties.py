@@ -28,6 +28,9 @@ from ccai.provisioning.venues.hyperv.hypervcloudprovisioner import (
 )
 
 from ccai.tests.provisioning.venues.hyperv import _specfactory
+from ccai.tests.provisioning.venues.hyperv.factories import (
+    FakeVpnControlPlane
+)
 from ccai.tests.provisioning.venues.hyperv._mockclient import (
     MockHypervClient
 )
@@ -49,8 +52,10 @@ def _build(*, with_vpn: bool, with_volume: bool):
     client = MockHypervClient()
     spec = _specfactory.make_basic_spec(with_vpn=with_vpn,
                                         with_volume=with_volume)
-    provisioner = HypervCloudProvisioner(venue=venue, client=client,
-                                         host_config=host_config, spec=spec)
+    # MYT-081 (D42 P5): a vpn_join needs a control plane to mint its key.
+    provisioner = HypervCloudProvisioner(
+        venue=venue, client=client, host_config=host_config, spec=spec,
+        vpn_control_plane=FakeVpnControlPlane())
     rtnval = (provisioner, client)
     return rtnval
 

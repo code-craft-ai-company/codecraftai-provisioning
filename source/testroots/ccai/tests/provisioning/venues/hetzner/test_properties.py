@@ -32,7 +32,9 @@ from ccai.provisioning.venues.hetzner.hetznerlocationconfig import (
     HetznerLocationConfig
 )
 
-from ccai.tests.provisioning.venues.hetzner._mockclient import MockHetznerClient
+from ccai.tests.provisioning.venues.hetzner._mockclient import (
+    MockHetznerClient, MockVpnControlPlane
+)
 from ccai.tests.provisioning.venues.hetzner._specfactory import basic_spec
 
 
@@ -48,9 +50,12 @@ def _build_provisioner(*, client: MockHetznerClient, with_vpn: bool
     venue = CloudVenue(name="hetzner-test", provider="hetzner",
                        region="nbg1", credential="hetzner-test")
     spec = basic_spec(with_vpn=with_vpn, with_volume=True)
+    # A vpn_join needs a control plane to mint its key (MYT-081, D42 P5).
+    vpn_control_plane = MockVpnControlPlane() if with_vpn else None
     rtnval = HetznerCloudProvisioner(
         venue=venue, credential=credential,
-        location_config=location_config, spec=spec, client=client)
+        location_config=location_config, spec=spec, client=client,
+        vpn_control_plane=vpn_control_plane)
     return rtnval
 
 

@@ -3,7 +3,7 @@
     :platform: Darwin, Linux, Unix, Windows
     :synopsis: Property-based (hypothesis) tests for the Proxmox VE venue
                provisioner — apply idempotence, destroy inversibility, tag
-               round-trip identity, and cloud-init snippet dedup.
+               round-trip identity, and NoCloud seed ISO determinism.
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
@@ -142,32 +142,29 @@ def test_tag_round_trip_identity(tags):
 
 
 @given(user_data=st.text(min_size=1, max_size=64), constraints={"max_examples": 40})
-def test_snippet_upload_dedup(user_data):
+def test_seed_iso_is_deterministic(user_data):
     """
-        Re-rendering and re-uploading an identical cloud-init snippet
-        uploads it only once; a differing body uploads a fresh snippet.
+        Rendering the same instance twice yields the same NoCloud seed ISO
+        (so a re-apply uploads identical content); a differing script
+        yields a different ISO.  (D42, NEW-C3: the seed ISO replaces the
+        unsupported snippet upload.)
     """
-    client = MockProxmoxClient()
-    renderer = PveCloudInitRenderer(client=client)
+    renderer = PveCloudInitRenderer()
     instance = make_instance()
     instance.user_data_script = user_data
 
-    renderer.render_and_upload(node_name="pve-node-1", instance=instance,
-                               keypairs=[make_keypair()],
-                               rendered_hostname="host", authkey="",
-                               aspects=_aspects())
-    renderer.render_and_upload(node_name="pve-node-1", instance=instance,
-                               keypairs=[make_keypair()],
-                               rendered_hostname="host", authkey="",
-                               aspects=_aspects())
-    assert client.upload_snippet_calls == 1
+    first = renderer.render_seed(instance=instance, keypairs=[make_keypair()],
+                                 rendered_hostname="host", authkey="")
+    second = renderer.render_seed(instance=instance,
+                                  keypairs=[make_keypair()],
+                                  rendered_hostname="host", authkey="")
+    assert first.digest == second.digest
 
     instance.user_data_script = user_data + "-altered"
-    renderer.render_and_upload(node_name="pve-node-1", instance=instance,
-                               keypairs=[make_keypair()],
-                               rendered_hostname="host", authkey="",
-                               aspects=_aspects())
-    assert client.upload_snippet_calls == 2
+    altered = renderer.render_seed(instance=instance,
+                                   keypairs=[make_keypair()],
+                                   rendered_hostname="host", authkey="")
+    assert altered.digest != first.digest
     return
 
 

@@ -11,16 +11,38 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any
+import re
+
+from typing import Any, List
 
 
 REDACTED_PLACEHOLDER: str = "<redacted>"
 
-# Field names whose values must never reach disk.
-_SENSITIVE_KEY_FRAGMENTS: tuple = (
-    "authkey", "auth_key", "secret", "password",
-    "token", "private_key", "client_secret",
-)
+# Field names whose values must never reach disk.  A key is split into
+# lower-case words (snake_case, kebab-case, dotted and camelCase) and is
+# sensitive when its last word, or its last two words, match (MYT-767): so
+# ``auth_token`` and ``adminPassword`` are redacted while
+# ``tokens_per_minute`` and ``user_data_present`` are not.  ``user_data`` / ``custom_data`` carry whole
+# bootstrap documents (base64 cloud-init with auth keys inside) and are
+# never persisted either (MYT-224).
+_SENSITIVE_KEY_WORDS: frozenset = frozenset({
+    "authkey", "secret", "password", "passwd", "token", "tskey",
+    "userdata", "customdata",
+})
+
+_SENSITIVE_KEY_WORD_PAIRS: frozenset = frozenset({
+    ("auth", "key"), ("private", "key"), ("api", "key"), ("access", "key"),
+    ("user", "data"), ("custom", "data"),
+})
+
+# Words that mark a secret wherever they appear in the key
+# (``secret_access_key``, ``password_hash``).
+_SENSITIVE_ANYWHERE_WORDS: frozenset = frozenset({
+    "secret", "password", "passwd",
+})
+
+_CAMEL_BOUNDARY_RE = re.compile(r"([a-z0-9])([A-Z])")
+_WORD_SPLIT_RE = re.compile(r"[^a-z0-9]+")
 
 
 # Path fragments that mark a cloud-init ``write_files`` entry as carrying a
@@ -32,19 +54,40 @@ _SENSITIVE_PATH_FRAGMENTS: tuple = (
 )
 
 
-def _is_sensitive_key(*, key: str) -> bool:
+def _key_words(*, key: Any) -> List[str]:
     """
-        Return True when ``key`` matches any sensitive fragment.
+        Split a dict key into lower-case words.
 
-        :param key: A dict key name.
+        :param key: A dict key (any type; non-strings are stringified).
+
+        :returns: The list of words.
+    """
+    text = _CAMEL_BOUNDARY_RE.sub(r"\1_\2", str(key)).lower()
+    rtnval = [word for word in _WORD_SPLIT_RE.split(text) if len(word) > 0]
+    return rtnval
+
+
+def _is_sensitive_key(*, key: Any) -> bool:
+    """
+        Return True when ``key`` names a sensitive value.
+
+        :param key: A dict key (any type).
 
         :returns: True when the key is considered sensitive.
     """
-    lowered = key.lower()
-    for fragment in _SENSITIVE_KEY_FRAGMENTS:
-        if fragment in lowered:
-            rtnval = True
-            return rtnval
+    words = _key_words(key=key)
+    if len(words) == 0:
+        rtnval = False
+        return rtnval
+    if words[-1] in _SENSITIVE_KEY_WORDS:
+        rtnval = True
+        return rtnval
+    if any(word in _SENSITIVE_ANYWHERE_WORDS for word in words):
+        rtnval = True
+        return rtnval
+    if len(words) >= 2 and (words[-2], words[-1]) in _SENSITIVE_KEY_WORD_PAIRS:
+        rtnval = True
+        return rtnval
     rtnval = False
     return rtnval
 

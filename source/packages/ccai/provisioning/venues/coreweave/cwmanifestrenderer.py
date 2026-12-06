@@ -23,6 +23,7 @@ require_venue_driver(venue="coreweave", driver_module="ccai.interop.kubernetes",
 from ccai.interop.kubernetes.specs.workloadspecs import (
     DeploymentSpec, JobSpec, PvcSpec, ServiceSpec
 )
+from ccai.interop.kubernetes.workload import SPEC_NAME_LABEL_KEY
 
 from ccai.provisioning.venues.coreweave.cwlabeltranslator import (
     CwLabelTranslator
@@ -182,7 +183,10 @@ class CwManifestRenderer:
         if len(port_numbers) == 0:
             port_numbers = [80]
 
-        selector = {RUN_ID_LABEL: run_id, "app": workload.name}
+        # Select on labels the Deployment's pods actually carry: the run-id
+        # label from the rendered labels and the spec-name label the
+        # interop DeploymentPrimitive puts on every pod template.
+        selector = {RUN_ID_LABEL: run_id, SPEC_NAME_LABEL_KEY: workload.name}
 
         rtnval = ServiceSpec(name=workload.name, ports=port_numbers,
                              selector=selector,

@@ -120,6 +120,7 @@ class VSphereCloudProvisioner(CloudProvisioner):
         else:
             self._ops = VSphereOps.from_credential(
                 host=config.host, credential=credential, port=config.port,
+                verify_certificate=config.verify_tls,
             )
 
         self._resolver: VsResolver = VsResolver(ops=self._ops,
@@ -275,9 +276,9 @@ class VSphereCloudProvisioner(CloudProvisioner):
         """
             Apply the spec idempotently.
 
-            Stages: distributed port groups -> Content Library / template
-            image resolution -> VM clone-or-create -> disk attach -> guest
-            customisation -> power-on.
+            Stages: pre-provisioned port-group resolution -> Content
+            Library / template image resolution -> VM clone-or-create ->
+            disk attach -> guest customisation -> power-on.
 
             :param aspects: ProvisioningAspects.
 
@@ -307,16 +308,12 @@ class VSphereCloudProvisioner(CloudProvisioner):
         for keypair in self._spec.keypairs:
             keypair_map[keypair.name] = keypair.public_key_material
 
-        # VPN auth-key (minted by the control plane when present).
-        authkey: Optional[str] = None
-        if self._vpn_control_plane is not None:
-            authkey = getattr(self._vpn_control_plane, "minted_authkey", None)
-
         # Compute.
         instance_state = self._apply_stages.apply_vms(
             spec=self._spec, run_id=run_id, aspects=effective_aspects,
             subnet_state=subnet_state, keypair_map=keypair_map,
-            authkey=authkey, created=created, skipped=skipped,
+            vpn_control_plane=self._vpn_control_plane,
+            created=created, skipped=skipped,
             vpn_records=vpn_records,
         )
 
@@ -358,7 +355,7 @@ class VSphereCloudProvisioner(CloudProvisioner):
 
     def inventory(self, *, aspects: Any = None) -> List[ProvisionedResource]:
         """
-            Enumerate VMs and port groups owned by the run.
+            Enumerate the VMs owned by the run.
 
             :param aspects: ProvisioningAspects.
 

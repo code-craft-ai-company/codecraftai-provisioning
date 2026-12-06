@@ -44,6 +44,16 @@ class _RecordingVPN:
         self.minted_authkey: str = "tskey-test"
         return
 
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects=None):
+        """
+            Hand out the fixed test auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
+
     def delete_device(self, *, device_id: str, aspects) -> None:
         """
             Record the deletion.

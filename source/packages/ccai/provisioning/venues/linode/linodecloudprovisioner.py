@@ -57,6 +57,11 @@ from ccai.provisioning.venues.linode.linodetagtranslator import (
 from ccai.provisioning.venues.linode.linodeuserdatarenderer import (
     LinodeUserDataRenderer
 )
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
 
 
 # HPC interconnect kinds Linode does not offer.  Only NONE is accepted.
@@ -207,6 +212,38 @@ class LinodeCloudProvisioner(CloudProvisioner):
                     ),
                 })
 
+        for instance in spec.instances:
+            # A Linode instance takes one Cloud Firewall at create (MYT-422).
+            sgs = instance.security_groups or []
+            if len(sgs) > 1:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("Linode attaches one Cloud Firewall per "
+                              "instance at create; {} security groups "
+                              "declared.").format(len(sgs)),
+                })
+            if instance.vpn_join is not None \
+                    and self._vpn_control_plane is None:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("vpn_join declared but no VPN control plane "
+                              "is configured to mint its auth key."),
+                })
+
+        # Every DNS record needs at least one non-empty value (MYT-423).
+        for record in spec.dns_records:
+            values = record.values or []
+            if len(values) == 0 or any(len(str(v)) == 0 for v in values):
+                errors.append({
+                    "resource": record.name,
+                    "error": "DNS record needs non-empty values.",
+                })
+
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances, venue_name="linode"))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name="linode"))
+
         # Tag validity (drives the round-trip / 50-char checks).
         for collection in (spec.networks, spec.security_groups,
                            spec.instances, spec.volumes):
@@ -285,13 +322,18 @@ class LinodeCloudProvisioner(CloudProvisioner):
             vpn_control_plane=self._vpn_control_plane,
         )
 
+        # MYT-081: mint one key per VPN-joined instance before any create.
+        authkey_for = mint_vpn_authkeys(
+            instances=self._spec.instances,
+            vpn_control_plane=self._vpn_control_plane, aspects=aspects)
+
         result = LinodeApplyResult()
         state = stages.apply_network_and_firewall(
             spec=self._spec, run_id=run_id, result=result, aspects=aspects,
         )
         stages.apply_instances_and_volumes(
             spec=self._spec, run_id=run_id, state=state, result=result,
-            aspects=aspects,
+            aspects=aspects, authkey_for=authkey_for,
         )
         stages.apply_object_storage_and_dns(
             spec=self._spec, run_id=run_id, result=result, aspects=aspects,
@@ -344,7 +386,7 @@ class LinodeCloudProvisioner(CloudProvisioner):
                               translator=self._translator)
         enumerator = LinodeInventory(client=client, reader=reader,
                                      translator=self._translator)
-        rtnval = enumerator.list_run(aspects=aspects)
+        rtnval = enumerator.list_run(aspects=aspects, spec=self._spec)
         return rtnval
 
     # ------------------------------------------------------------------
@@ -394,18 +436,16 @@ class LinodeCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (required).
 
             :param aspects: Aspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects carry no run id.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "linode-{}".format(self._venue.name)
+        # D42 P6: no constant per-venue fallback.
+        rtnval = require_runid(aspects=aspects, venue_name=self._venue.name)
         return rtnval
 
     @staticmethod

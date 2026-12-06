@@ -14,7 +14,7 @@ __credits__ = []
 import ipaddress
 import os
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 
 from ccai.credentials.azuremanagedidentitycredential import (
     AzureManagedIdentityCredential
@@ -43,6 +43,15 @@ from ccai.provisioning.model.cloud.acceleratornotofferederror import (
     AcceleratorNotOfferedOnVenueError
 )
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
+from ccai.provisioning.cloudinit.bootstrapsecrets import (
+    current_bootstrap_secrets
+)
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, unsupported_feature_error, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 
 from ccai.provisioning.venues.azure.azureerrors import (
     AzureValidationError
@@ -55,11 +64,11 @@ from ccai.provisioning.venues.azure.azuresessionfactory import (
 )
 from ccai.provisioning.venues.azure.azurespec import AzureSpec
 from ccai.provisioning.venues.azure.azuretagging import (
-    AZURE_TAG_KEY_MAX, AZURE_TAG_VALUE_MAX
+    AZURE_TAG_KEY_MAX, AZURE_TAG_VALUE_MAX, from_azure
 )
 from ccai.provisioning.venues.azure.azuretask import resolve_poller
 from ccai.provisioning.venues.azure.resources.blobmanager import (
-    BlobManager, storage_account_name
+    BlobManager
 )
 from ccai.provisioning.venues.azure.resources.diskmanager import (
     DiskManager
@@ -72,7 +81,9 @@ from ccai.provisioning.venues.azure.resources.lustremanager import (
     LustreManager
 )
 from ccai.provisioning.venues.azure.resources.nicmanager import NicManager
-from ccai.provisioning.venues.azure.resources.nsgmanager import NsgManager
+from ccai.provisioning.venues.azure.resources.nsgmanager import (
+    NsgManager, nsg_rule_errors
+)
 from ccai.provisioning.venues.azure.resources.placement import (
     PlacementManager
 )
@@ -96,6 +107,15 @@ _UNSUPPORTED_FS_KINDS = frozenset({"WEKA", "VAST", "GPFS", "BEEGFS",
 # Interconnect kinds the Azure venue refuses (EFA is AWS-only; OCI_RDMA is
 # Oracle-only).  Azure exposes RDMA only through InfiniBand on NDv5 / NCv4.
 _REJECTED_INTERCONNECTS = frozenset({"EFA", "OCI_RDMA"})
+
+# The kinds inventory() enumerates (MYT-075); DNS records and attach-only
+# shared filesystems are not owned resources.
+_INVENTORY_KINDS = frozenset({"resource_group", "network", "subnet", "sg",
+                              "nic", "public_ip", "placement_group",
+                              "instance", "volume", "bucket"})
+
+# Azure data-disk LUNs per VM (MYT-406).
+_MAX_DATA_DISK_LUNS: int = 64
 
 _INFINIBAND_INTERCONNECTS = frozenset({"INFINIBAND_HDR", "INFINIBAND_NDR",
                                        "INFINIBAND_XDR"})
@@ -215,6 +235,7 @@ class AzureCloudProvisioner(CloudProvisioner):
         # Tracked across apply / destroy.
         self._last_run_id: Optional[str] = None
         self._last_vpn_records: List[Dict[str, Any]] = []
+        self._generated_secrets: Dict[str, str] = {}
         return
 
     @classmethod
@@ -225,6 +246,16 @@ class AzureCloudProvisioner(CloudProvisioner):
             :returns: True.
         """
         rtnval = True
+        return rtnval
+
+    @classmethod
+    def inventory_kinds(cls) -> Optional[FrozenSet[str]]:
+        """
+            The resource kinds :meth:`inventory` enumerates (MYT-075).
+
+            :returns: The kind set.
+        """
+        rtnval: Optional[FrozenSet[str]] = _INVENTORY_KINDS
         return rtnval
 
     # ------------------------------------------------------------------
@@ -361,6 +392,66 @@ class AzureCloudProvisioner(CloudProvisioner):
                                         "Placement Group will be created "
                                         "automatically."),
                         })
+
+        # Features this venue cannot honour (D42 P4): REACQUIRE without a
+        # reacquire hook (MYT-398), Twingate joins (MYT-076/588).
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name=self.VENUE_NAME))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name=self.VENUE_NAME))
+
+        # NSG rules the NSG model can express (MYT-226, MYT-276).
+        for sg in spec.security_groups:
+            errors.extend(nsg_rule_errors(security_group=sg))
+
+        # One NSG per NIC (MYT-225): an instance names at most one group,
+        # and it must exist.
+        sg_names = {sg.name for sg in spec.security_groups}
+        subnet_names = {subnet.name for subnet in spec.subnets}
+        for instance in spec.instances:
+            groups = list(instance.security_groups or [])
+            if len(groups) > 1:
+                errors.append(unsupported_feature_error(
+                    resource=instance.name, venue_name=self.VENUE_NAME,
+                    feature="More than one security group per instance",
+                    hint="An Azure NIC takes exactly one NSG; merge the "
+                         "rules into one group."))
+            for group in groups:
+                if group not in sg_names:
+                    errors.append({
+                        "resource": instance.name,
+                        "error": ("Instance references unknown security "
+                                  "group: {}.").format(group),
+                    })
+            if instance.subnet not in subnet_names:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("Instance references unknown subnet: "
+                              "{}.").format(instance.subnet),
+                })
+
+        # Volumes attach as data disks of a known instance (MYT-406).
+        instance_names = {inst.name for inst in spec.instances}
+        luns: Dict[str, int] = {}
+        for vol in spec.volumes:
+            if vol.attached_to is None or len(vol.attached_to) == 0:
+                continue
+            if vol.attached_to not in instance_names:
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("Volume references unknown instance: "
+                              "{}.").format(vol.attached_to),
+                })
+                continue
+            luns[vol.attached_to] = luns.get(vol.attached_to, 0) + 1
+            if luns[vol.attached_to] > _MAX_DATA_DISK_LUNS:
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("More than {} data disks on instance "
+                              "{}.").format(_MAX_DATA_DISK_LUNS,
+                                            vol.attached_to),
+                })
 
         # Tag length checks on every declared resource.
         for entry in _all_tags_of(spec=spec):
@@ -572,9 +663,9 @@ class AzureCloudProvisioner(CloudProvisioner):
 
         # Buckets (blob).
         for bucket in spec.buckets:
-            account = storage_account_name(run_id=run_id, name=bucket.name)
-            existing = self._blob_mgr.find(resource_group=resource_group,
-                                           account_name=account)
+            _account, existing = self._blob_mgr.resolve_account(
+                resource_group=resource_group, run_id=run_id,
+                name=bucket.name)
             if existing is None:
                 actions.append(self._planned_action_for(
                     intent=PlannedActionIntent.CREATE,
@@ -700,6 +791,7 @@ class AzureCloudProvisioner(CloudProvisioner):
         created: List[ProvisionedResource] = []
         updated: List[ProvisionedResource] = []
         skipped: List[str] = []
+        errors: List[Dict[str, Any]] = []
         vpn_records: List[Dict[str, Any]] = []
 
         spec = self._spec
@@ -750,15 +842,17 @@ class AzureCloudProvisioner(CloudProvisioner):
         for subnet in spec.subnets:
             parent = vnet_state.get(subnet.network, None)
             if parent is None:
+                # MYT-400: an unresolved reference is an error, not a skip.
+                errors.append({
+                    "resource": subnet.name,
+                    "error": ("Subnet references unknown network {!r}; not "
+                              "created.").format(subnet.network),
+                })
                 continue
-            # First NSG in the parent network (if any) decorates the subnet.
+            # MYT-225: NSGs are associated per NIC from the instance's own
+            # security_groups, never "first NSG of the network" on the
+            # subnet (that applied one group's rules to every instance).
             nsg_id: Optional[str] = None
-            for sg in spec.security_groups:
-                if sg.network == subnet.network:
-                    nsg_res = nsg_state.get(sg.name, None)
-                    if nsg_res is not None:
-                        nsg_id = nsg_res.venue_id
-                    break
 
             existed = self._subnet_mgr.find(
                 resource_group=resource_group, vnet_name=subnet.network,
@@ -781,12 +875,55 @@ class AzureCloudProvisioner(CloudProvisioner):
             keypair_material[kp.name] = kp.public_key_material
 
         # --- compute ---
+        # Managed disks are created first so a new VM attaches its volumes
+        # as data disks at create (MYT-406).
+        disk_state: Dict[str, ProvisionedResource] = {}
+        for vol in spec.volumes:
+            if vol.attached_to is not None and \
+                    vol.attached_to not in {i.name for i in spec.instances}:
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("Volume references unknown instance {!r}; not "
+                              "created.").format(vol.attached_to),
+                })
+                continue
+            existed = self._disk_mgr.find(resource_group=resource_group,
+                                          name=vol.name) is not None
+            resource = self._disk_mgr.ensure(
+                desired=vol, resource_group=resource_group,
+                location=location, run_id=run_id,
+                default_tags=default_tags,
+                attach_vm_name=vol.attached_to, aspects=aspects,
+            )
+            disk_state[vol.name] = resource
+            if existed:
+                skipped.append(vol.name)
+            else:
+                created.append(resource)
+
         vm_state: Dict[str, ProvisionedResource] = {}
-        for inst in spec.instances:
+        for index, inst in enumerate(spec.instances):
             subnet_res = subnet_state.get(inst.subnet, None)
             if subnet_res is None:
+                errors.append({
+                    "resource": inst.name,
+                    "error": ("Instance references unresolved subnet {!r}; "
+                              "not launched.").format(inst.subnet),
+                })
                 continue
             subnet_id = subnet_res.venue_id
+
+            nic_nsg_id: Optional[str] = None
+            for group in list(inst.security_groups or [])[:1]:
+                nsg_res = nsg_state.get(group, None)
+                if nsg_res is None:
+                    errors.append({
+                        "resource": inst.name,
+                        "error": ("Instance references unresolved security "
+                                  "group {!r}.").format(group),
+                    })
+                    continue
+                nic_nsg_id = nsg_res.venue_id
 
             public_ip_id: Optional[str] = None
             if inst.public_ip is True:
@@ -804,6 +941,7 @@ class AzureCloudProvisioner(CloudProvisioner):
                 location=location, subnet_id=subnet_id,
                 public_ip_id=public_ip_id, run_id=run_id,
                 default_tags=default_tags, aspects=aspects,
+                nsg_id=nic_nsg_id,
             )
             if nic_existed:
                 skipped.append(nic_resource.name)
@@ -814,21 +952,62 @@ class AzureCloudProvisioner(CloudProvisioner):
             if inst.keypair is not None:
                 admin_public_key = keypair_material.get(inst.keypair, None)
 
-            authkey: Optional[str] = None
-            if inst.vpn_join is not None and self._vpn_control_plane is not None:
-                authkey = getattr(self._vpn_control_plane, "minted_authkey",
-                                  None)
+            existing_vm = self._vm_mgr.find(resource_group=resource_group,
+                                            name=inst.name)
+            vm_existed = existing_vm is not None
 
-            vm_existed = self._vm_mgr.find(resource_group=resource_group,
-                                           name=inst.name) is not None
+            # MYT-076: one single-use key per new VPN-joined VM.
+            authkey: Optional[str] = None
+            if not vm_existed:
+                authkey = mint_vpn_authkey(
+                    instance=inst, vpn_control_plane=self._vpn_control_plane,
+                    aspects=aspects)
+
+            data_disks: List[Dict[str, Any]] = []
+            for vol in spec.volumes:
+                disk_res = disk_state.get(vol.name, None)
+                if vol.attached_to != inst.name or disk_res is None:
+                    continue
+                data_disks.append({"name": vol.name, "id": disk_res.venue_id,
+                                   "lun": len(data_disks)})
+
             resource, info = self._vm_mgr.ensure(
                 desired=inst, resource_group=resource_group,
                 location=location, run_id=run_id,
                 nic_id=nic_resource.venue_id,
                 admin_public_key=admin_public_key,
                 default_tags=default_tags, authkey=authkey, aspects=aspects,
+                index=index, data_disks=data_disks,
             )
             vm_state[inst.name] = resource
+
+            # MYT-010: a generated admin password goes to the operator once
+            # through the engine's bootstrap-secret channel (or this
+            # provisioner when used directly); never into state.
+            admin_password = info.pop("admin_password", None)
+            if admin_password is not None:
+                self._record_generated_secret(
+                    key="{}/{}/admin_password".format(self._venue.name,
+                                                      inst.name),
+                    value=admin_password)
+
+            # MYT-406: a volume added to an existing VM cannot be attached
+            # yet (needs a VM update); report it instead of claiming it.
+            if vm_existed and len(data_disks) > 0:
+                attached_ids = {
+                    str(getattr(getattr(disk, "managed_disk", None), "id", ""))
+                    for disk in (getattr(getattr(existing_vm, "storage_profile",
+                                                 None), "data_disks", None)
+                                 or [])
+                }
+                for entry in data_disks:
+                    if entry["id"] not in attached_ids:
+                        errors.append({
+                            "resource": entry["name"],
+                            "error": ("Volume cannot be attached to the "
+                                      "existing VM {!r}; re-create the VM "
+                                      "to attach it.").format(inst.name),
+                        })
 
             if vm_existed:
                 skipped.append(inst.name)
@@ -842,37 +1021,18 @@ class AzureCloudProvisioner(CloudProvisioner):
                         "vpn_device_id": info.get("vpn_device_id", None),
                     })
 
-        # Volumes (managed disk).
-        for vol in spec.volumes:
-            attach_vm_name: Optional[str] = None
-            if vol.attached_to is not None:
-                target = vm_state.get(vol.attached_to, None)
-                if target is not None:
-                    attach_vm_name = target.name
-
-            existed = self._disk_mgr.find(resource_group=resource_group,
-                                          name=vol.name) is not None
-            resource = self._disk_mgr.ensure(
-                desired=vol, resource_group=resource_group,
-                location=location, run_id=run_id,
-                default_tags=default_tags,
-                attach_vm_name=attach_vm_name, aspects=aspects,
-            )
-            if existed:
-                skipped.append(vol.name)
-            else:
-                created.append(resource)
-
-        # Shared filesystems (attach-only).
+        # Shared filesystems (attach-only): nothing is created, so the
+        # attach is an update (MYT-075).
         for sfs in spec.shared_filesystems:
             resource = self._lustre_mgr.attach(desired=sfs, aspects=aspects)
-            created.append(resource)
+            updated.append(resource)
 
         # --- storage ---
         for bucket in spec.buckets:
-            account = storage_account_name(run_id=run_id, name=bucket.name)
-            existed = self._blob_mgr.find(resource_group=resource_group,
-                                          account_name=account) is not None
+            _account, found = self._blob_mgr.resolve_account(
+                resource_group=resource_group, run_id=run_id,
+                name=bucket.name)
+            existed = found is not None
             resource = self._blob_mgr.ensure(
                 desired=bucket, resource_group=resource_group,
                 location=location, run_id=run_id,
@@ -884,17 +1044,19 @@ class AzureCloudProvisioner(CloudProvisioner):
                 created.append(resource)
 
         # --- dns ---
+        # Record-set PUT is an idempotent upsert, not inventoried: an
+        # update (MYT-075).
         for record in spec.dns_records:
             resource = self._dns_mgr.ensure(
                 desired=record, resource_group=resource_group,
                 run_id=run_id, aspects=aspects,
             )
-            created.append(resource)
+            updated.append(resource)
 
         self._last_vpn_records = vpn_records
 
         rtnval = ProvisioningResult(created=created, updated=updated,
-                                    skipped=skipped, errors=[])
+                                    skipped=skipped, errors=errors)
         return rtnval
 
     def _ensure_public_ip(self, *, instance_name: str, resource_group: str,
@@ -953,63 +1115,73 @@ class AzureCloudProvisioner(CloudProvisioner):
 
     def _destroy_impl(self, *, aspects: Any) -> None:
         """
-            Destroy every owned resource in reverse dependency order.
+            Destroy every owned resource in dependency order (MYT-157): VMs
+            first, each delete poller resolved, then the NICs, public IPs,
+            disks and networking they used, the resource group last.  Every
+            step is attempted; failures are raised together (D42 P3).
 
             :param aspects: ProvisioningAspects.
+
+            :raises: ProvisioningDestroyError when any step failed.
         """
         run_id = self._run_id(aspects=aspects)
         resource_group = self._region_config.resource_group
+        sweep = DestroySweep(venue_name=self._venue.name)
 
         # 1. DNS records — undo upserts.
         if self._spec is not None:
             for record in self._spec.dns_records:
-                self._dns_mgr.destroy_record(
-                    desired=record, resource_group=resource_group,
-                    aspects=aspects,
-                )
+                sweep.run(step="dns record {}".format(record.name),
+                          func=lambda record=record: self._dns_mgr.destroy_record(
+                              desired=record, resource_group=resource_group,
+                              aspects=aspects))
 
-        # 2. Blob storage accounts.
-        self._blob_mgr.destroy(resource_group=resource_group,
-                               run_id=run_id, aspects=aspects)
-
-        # 3. VMs — capture vpn device records first.
+        # 2. VMs — capture vpn device records; pollers resolved.
         terminated = self._vm_mgr.destroy(resource_group=resource_group,
-                                          run_id=run_id, aspects=aspects)
+                                          run_id=run_id, aspects=aspects,
+                                          sweep=sweep)
 
-        # 4. VPN control-plane device cleanup.
+        # 3. VPN control-plane device cleanup.
         if self._vpn_control_plane is not None:
-            for record in self._last_vpn_records:
+            device_ids: List[str] = []
+            for record in list(self._last_vpn_records) + list(terminated):
                 device_id = record.get("vpn_device_id", None)
                 if device_id is None or len(str(device_id)) == 0:
                     continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
-            for record in terminated:
-                device_id = record.get("vpn_device_id", None)
-                if device_id is None or len(str(device_id)) == 0:
-                    continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
+                if device_id not in device_ids:
+                    device_ids.append(device_id)
+            for device_id in device_ids:
+                sweep.run(step="vpn device {}".format(device_id),
+                          func=lambda device_id=device_id: delete_vpn_device(
+                              vpn_control_plane=self._vpn_control_plane,
+                              device_id=device_id, aspects=aspects))
 
-        # 5. NICs.
+        # 4. NICs.
         self._nic_mgr.destroy(resource_group=resource_group,
-                              run_id=run_id, aspects=aspects)
+                              run_id=run_id, aspects=aspects, sweep=sweep)
+
+        # 5. Public IPs (MYT-159).
+        self._destroy_public_ips(resource_group=resource_group,
+                                 run_id=run_id, aspects=aspects, sweep=sweep)
 
         # 6. Managed disks.
         self._disk_mgr.destroy(resource_group=resource_group,
-                               run_id=run_id, aspects=aspects)
+                               run_id=run_id, aspects=aspects, sweep=sweep)
 
-        # 7. Proximity Placement Groups.
+        # 7. Blob storage accounts.
+        self._blob_mgr.destroy(resource_group=resource_group,
+                               run_id=run_id, aspects=aspects, sweep=sweep)
+
+        # 8. Proximity Placement Groups.
         self._placement_mgr.destroy(resource_group=resource_group,
-                                    run_id=run_id, aspects=aspects)
+                                    run_id=run_id, aspects=aspects,
+                                    sweep=sweep)
 
-        # 8. NSGs.
+        # 9. NSGs.
         self._nsg_mgr.destroy(resource_group=resource_group,
-                              run_id=run_id, aspects=aspects)
+                              run_id=run_id, aspects=aspects, sweep=sweep)
 
-        # 9. Subnets.
+        # 10. Subnets.
         if self._spec is not None:
             subnets_by_vnet: Dict[str, List[str]] = {}
             for subnet in self._spec.subnets:
@@ -1018,16 +1190,72 @@ class AzureCloudProvisioner(CloudProvisioner):
             for vnet_name, subnet_names in subnets_by_vnet.items():
                 self._subnet_mgr.destroy(
                     resource_group=resource_group, vnet_name=vnet_name,
-                    subnet_names=subnet_names, aspects=aspects,
+                    subnet_names=subnet_names, aspects=aspects, sweep=sweep,
                 )
 
-        # 10. VNets.
+        # 11. VNets.
         self._vnet_mgr.destroy(resource_group=resource_group,
-                               run_id=run_id, aspects=aspects)
+                               run_id=run_id, aspects=aspects, sweep=sweep)
 
-        # 11. ResourceGroup — only when empty and owned by the run-id.
-        self._rg_mgr.destroy(name=resource_group, run_id=run_id,
-                             aspects=aspects)
+        # 12. ResourceGroup — only when empty and owned by the run-id, and
+        # only after every delete above has finished.
+        if len(sweep.failures) == 0:
+            sweep.run(step="resource group {}".format(resource_group),
+                      func=lambda: self._rg_mgr.destroy(
+                          name=resource_group, run_id=run_id,
+                          aspects=aspects))
+
+        sweep.raise_if_failed()
+        return
+
+    def _owned_public_ips(self, *, resource_group: str,
+                          run_id: str) -> List[Any]:
+        """
+            The run's public IP addresses in the resource group.
+
+            :param resource_group: ResourceGroup name.
+            :param run_id: Run identifier.
+
+            :returns: The live public IP objects.
+        """
+        from ccai.provisioning.venues.azure.azureidempotency import (
+            belongs_to_run
+        )
+        from ccai.restclient.azure.azurearmerror import ResourceNotFoundError
+
+        client = self._session_factory.network_client()
+        try:
+            listing = list(client.public_ip_addresses.list(
+                resource_group_name=resource_group))
+        except ResourceNotFoundError:
+            listing = []
+        rtnval = [pip for pip in listing
+                  if belongs_to_run(azure_tags=getattr(pip, "tags", None),
+                                    run_id=run_id)]
+        return rtnval
+
+    def _destroy_public_ips(self, *, resource_group: str, run_id: str,
+                            aspects: Any, sweep: DestroySweep) -> None:
+        """
+            Delete the run's public IP addresses (MYT-159).
+
+            :param resource_group: ResourceGroup name.
+            :param run_id: Run identifier.
+            :param aspects: Aspects (bound the delete pollers).
+            :param sweep: The destroy sweep.
+        """
+        client = self._session_factory.network_client()
+        for pip in self._owned_public_ips(resource_group=resource_group,
+                                          run_id=run_id):
+            pip_name = getattr(pip, "name", "")
+            sweep.run(
+                step="public_ip {}".format(pip_name),
+                func=lambda pip_name=pip_name: resolve_poller(
+                    poller=client.public_ip_addresses.begin_delete(
+                        resource_group_name=resource_group,
+                        public_ip_address_name=pip_name),
+                    aspects=aspects,
+                    description="delete public ip {}".format(pip_name)))
         return
 
     # ------------------------------------------------------------------
@@ -1061,6 +1289,14 @@ class AzureCloudProvisioner(CloudProvisioner):
                                             run_id=run_id))
         out.extend(self._nic_mgr.list_owned(resource_group=resource_group,
                                             run_id=run_id))
+        for pip in self._owned_public_ips(resource_group=resource_group,
+                                          run_id=run_id):
+            out.append(ProvisionedResource(
+                kind="public_ip", name=getattr(pip, "name", ""),
+                venue_id=getattr(pip, "id", getattr(pip, "name", "")),
+                attributes={"resource_group": resource_group},
+                tags=from_azure(azure_tags=getattr(pip, "tags", None)),
+            ))
         out.extend(self._placement_mgr.list_owned(
             resource_group=resource_group, run_id=run_id))
         out.extend(self._vm_mgr.list_owned(resource_group=resource_group,
@@ -1107,18 +1343,43 @@ class AzureCloudProvisioner(CloudProvisioner):
         rtnval = [dict(entry) for entry in self._last_vpn_records]
         return rtnval
 
+    def _record_generated_secret(self, *, key: str, value: str) -> None:
+        """
+            Hand a generated secret to the operator (MYT-010): through the
+            engine's bound bootstrap-secret container when present,
+            otherwise kept here for :meth:`take_generated_secrets`.
+
+            :param key: ``<venue>/<instance>/<purpose>``.
+            :param value: The secret.
+        """
+        bound = current_bootstrap_secrets()
+        if bound is not None:
+            bound.record_generated_secret(key=key, value=value)
+        else:
+            self._generated_secrets[key] = value
+        return
+
+    def take_generated_secrets(self) -> Dict[str, str]:
+        """
+            Return the secrets generated by direct (engine-less) applies and
+            forget them (delivered once).
+
+            :returns: Map of key to secret.
+        """
+        rtnval = dict(self._generated_secrets)
+        self._generated_secrets.clear()
+        return rtnval
+
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (D42 P6: the engine
+            always seeds it; no venue-name fallback, MYT-589).
 
             :param aspects: ProvisioningAspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects carry no run id.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "azure-{}".format(self._venue.name)
+        rtnval = require_runid(aspects=aspects, venue_name=self.VENUE_NAME)
         return rtnval

@@ -13,6 +13,7 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudnetwork import CloudNetwork
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
@@ -150,13 +151,16 @@ class VnetManager:
         return rtnval
 
     def destroy(self, *, resource_group: str,
-                run_id: str, aspects: Any) -> List[str]:
+                run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned VNet in the ResourceGroup for the run.
 
             :param resource_group: ResourceGroup name.
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the delete pollers).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed VNet names.
         """
@@ -164,6 +168,8 @@ class VnetManager:
 
         client = self._network()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="azure")
         try:
             listing = list(client.virtual_networks.list(
                 resource_group_name=resource_group
@@ -183,17 +189,20 @@ class VnetManager:
                                   run_id=run_id):
                 continue
             vnet_name = getattr(vnet, "name", "")
-            try:
-                client.virtual_networks.begin_delete(
-                    resource_group_name=resource_group,
-                    virtual_network_name=vnet_name,
-                )
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, vnet_name),
+                func=lambda vnet_name=vnet_name: resolve_poller(
+                    poller=client.virtual_networks.begin_delete(
+                        resource_group_name=resource_group,
+                        virtual_network_name=vnet_name,
+                    ),
+                    aspects=aspects,
+                    description="delete {} {}".format(self.KIND, vnet_name)))
+            if done:
                 deleted.append(vnet_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

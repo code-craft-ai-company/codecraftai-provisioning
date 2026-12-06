@@ -69,7 +69,8 @@ class MockVSphereOps:
 
     def __init__(self, *, library_items: Optional[Dict[str, str]] = None,
                  template_names: Optional[List[str]] = None,
-                 datastore_free_gb: float = 4096.0) -> None:
+                 datastore_free_gb: float = 4096.0,
+                 port_group_names: Optional[List[str]] = None) -> None:
         """
             Construct a MockVSphereOps.
 
@@ -78,6 +79,9 @@ class MockVSphereOps:
             :param template_names: List of VM-template names that resolve via
                                    the folder fallback.
             :param datastore_free_gb: Free space reported by the datastore.
+            :param port_group_names: Pre-provisioned port groups present in
+                                     the mock vCenter (default ``["pg-a"]``,
+                                     the subnet of ``basic_spec``).
         """
         self._library_items: Dict[str, str] = library_items if library_items is not None else {}
         self._template_names: List[str] = template_names if template_names is not None else []
@@ -88,6 +92,13 @@ class MockVSphereOps:
         self.disks: List[Dict[str, Any]] = []
         self.calls: List[str] = []
         self._next_id: int = 0
+
+        if port_group_names is None:
+            port_group_names = ["pg-a"]
+        for pg_name in port_group_names:
+            self.port_groups[pg_name] = {
+                "network_id": self._alloc_id(prefix="dvportgroup"),
+                "vlan_id": 0, "switch": "dvs-a"}
         return
 
     def _alloc_id(self, *, prefix: str) -> str:

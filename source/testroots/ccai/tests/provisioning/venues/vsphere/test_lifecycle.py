@@ -62,6 +62,16 @@ class _RecordingVPN:
         self.minted_authkey: str = "tskey-test-vsphere"
         return
 
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects=None):
+        """
+            Hand out the fixed test auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
+
     def delete_device(self, *, device_id: str, aspects) -> None:
         """
             Record the deletion.
@@ -85,7 +95,9 @@ def test_plan_then_apply_creates_resources(venue, credential, config,
 
     result = provisioner.apply(aspects=aspects)
     kinds = {r.kind for r in result.created}
-    assert {"subnet", "instance", "volume"}.issubset(kinds)
+    assert {"instance", "volume"}.issubset(kinds)
+    # NEW-C4: the subnet attaches to its pre-provisioned port group.
+    assert "pg-a" in result.skipped
     return
 
 
@@ -146,8 +158,9 @@ def test_apply_with_vpn_join_carries_cloud_init(venue, credential, config,
 
     customization = ops.customization_for(vm_id=vm_resource.venue_id)
     assert customization is not None
-    body = customization["cloud_init_user_data"]
-    assert "#cloud-config" in body
+    # NEW-C5: the bootstrap travels as run_command_scripts (the
+    # VmGuestCustomizationSpec field restclient-vsphere renders).
+    body = "\n".join(customization["run_command_scripts"])
     assert "tailscale" in body
     assert "bringup" in body
     assert "vm-inst-a" == customization["hostname"]

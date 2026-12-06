@@ -28,6 +28,9 @@ from ccai.provisioning.venuedrivers import require_venue_driver
 require_venue_driver(venue="coreweave", driver_module="ccai.interop.kubernetes",
                      driver_distribution="codecraftai-interop-kubernetes")
 
+from ccai.interop.kubernetes.exceptions.kuberneteserrors import (
+    KubernetesResourceNotFoundError
+)
 from ccai.interop.kubernetes.kubernetesclient import KubernetesClient
 from ccai.interop.kubernetes.specs.workloadspecs import NamespaceSpec
 
@@ -96,6 +99,42 @@ def _first_accelerator(workload: Any) -> Optional[Any]:
         rtnval = None
         return rtnval
     rtnval = accelerators[0]
+    return rtnval
+
+
+def _get_or_none(*, getter: Any) -> Optional[Any]:
+    """
+        Issue a Kubernetes ``get`` and map an absent resource to ``None``.
+
+        interop-kubernetes raises :class:`KubernetesResourceNotFoundError` for
+        an absent object (older releases and the test doubles raise
+        ``KeyError``); any other failure propagates.
+
+        :param getter: A zero-argument callable issuing the ``get``.
+
+        :returns: The resource info, or ``None`` when it does not exist.
+    """
+    try:
+        rtnval = getter()
+    except (KubernetesResourceNotFoundError, KeyError):
+        rtnval = None
+    return rtnval
+
+
+def _owned_by_run(*, info: Any, run_id: str) -> bool:
+    """
+        Report whether a Kubernetes resource carries this run's run-id label.
+
+        :param info: The resource info returned by a primitive ``get``.
+        :param run_id: The ccai run identifier.
+
+        :returns: ``True`` when the resource's labels name ``run_id``.
+    """
+    labels = getattr(info, "labels", None)
+    if labels is None:
+        rtnval = False
+        return rtnval
+    rtnval = labels.get(RUN_ID_LABEL, None) == run_id
     return rtnval
 
 
@@ -283,6 +322,8 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
             err_msg = os.linesep.join(err_msg_lines)
             raise CwValidationError(err_msg)
 
+        self._reject_unimplemented_features()
+
         # A kubeconfig source must be resolvable.
         credential = self._coreweave_client.credential
         if credential is None:
@@ -319,6 +360,44 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
 
         rtnval = ValidationResult(ok=True)
         return rtnval
+
+    def _reject_unimplemented_features(self) -> None:
+        """
+            Refuse spec features the CoreWeave venue cannot realise yet.
+
+            - ``sub_mode='sunk'``: the Sunk bundle needs a DaemonSet apply that
+              interop-kubernetes does not offer yet, so nothing would be
+              created while apply reported the whole bundle (MYT-077).
+            - ``vpn_joins``: no Tailscale sidecar or auth key is wired into
+              the rendered workloads, so the workloads would never join the
+              tailnet (MYT-407).
+
+            :returns: ``None``.
+
+            :raises: :class:`CwValidationError` naming the refused feature.
+        """
+        if self._spec.sub_mode == "sunk":
+            err_msg_lines = ["The CoreWeave venue cannot apply sub_mode='sunk' "
+                             "yet."]
+            err_msg_lines.append("The Sunk bundle needs a DaemonSet apply that "
+                                 "codecraftai-interop-kubernetes does not "
+                                 "offer yet.")
+            err_msg_lines.append("Run the workloads as Kubernetes Jobs / "
+                                 "Services (no sub_mode) until it does.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwValidationError(err_msg)
+
+        if len(self._spec.vpn_joins) > 0:
+            err_msg_lines = ["The CoreWeave venue cannot join workloads to a "
+                             "VPN yet."]
+            err_msg_lines.append("VPN JOINS: {}".format(
+                ", ".join(sorted(self._spec.vpn_joins.keys()))))
+            err_msg_lines.append("Remove vpn_joins from the "
+                                 "CoreweaveWorkloadSpec.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwValidationError(err_msg)
+
+        return
 
     # ------------------------------------------------------------------
     # plan
@@ -473,9 +552,16 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
             :param aspects: Behaviour control.
 
             :returns: A :class:`ProvisioningResult`.
+
+            :raises: :class:`CwValidationError` when the spec asks for a
+                feature the venue cannot realise yet (Sunk, VPN joins).
         """
         if aspects is None:
             aspects = Aspects()
+
+        # Refuse before touching the cluster rather than report resources
+        # that were never created.
+        self._reject_unimplemented_features()
 
         kube = self._ensure_kubernetes_client(aspects=aspects)
         namespace = self._spec.namespace
@@ -652,13 +738,19 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
         if self._spec.sub_mode == "sunk":
             self._destroy_sunk(kube=kube, namespace=namespace)
         else:
+            # Only resources carrying this run's run-id label are deleted:
+            # a same-named workload of another run or of the operator is
+            # left alone.
+            run_id = self._spec.run_id
             for service in self._spec.services:
-                kube.services.delete(name=service.name, namespace=namespace)
-                kube.deployments.delete(name=service.name,
-                                        namespace=namespace)
+                for primitive in (kube.services, kube.deployments):
+                    self._delete_if_owned(primitive=primitive,
+                                          name=service.name,
+                                          namespace=namespace, run_id=run_id)
 
             for job in self._spec.jobs:
-                kube.jobs.delete(name=job.name, namespace=namespace)
+                self._delete_if_owned(primitive=kube.jobs, name=job.name,
+                                      namespace=namespace, run_id=run_id)
 
         # Shared-filesystem PVCs are torn down after the workloads that
         # mount them.
@@ -675,12 +767,9 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
             hostnames=vpn_hostnames, aspects=aspects)
 
         # The namespace is removed only when it is owned by this run.
-        ns_info = None
-        try:
-            ns_info = kube.namespaces.get(name=namespace)
-        except KeyError:
-            # An absent namespace is already destroyed.
-            ns_info = None
+        # An absent namespace is already destroyed.
+        ns_info = _get_or_none(
+            getter=lambda: kube.namespaces.get(name=namespace))
 
         if ns_info is not None:
             ns_labels = getattr(ns_info, "labels", None)
@@ -688,6 +777,29 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                 owned = ns_labels.get(RUN_ID_LABEL, None) == self._spec.run_id
                 if owned is True:
                     kube.namespaces.delete(name=namespace)
+
+        return
+
+    def _delete_if_owned(self, *, primitive: Any, name: str, namespace: str,
+                         run_id: str) -> None:
+        """
+            Delete a namespaced workload resource when it exists and carries
+            this run's run-id label.
+
+            :param primitive: The interop workload primitive.
+            :param name: The resource name.
+            :param namespace: The target namespace.
+            :param run_id: The ccai run identifier.
+
+            :returns: ``None``.
+        """
+        info = _get_or_none(
+            getter=lambda: primitive.get(name=name, namespace=namespace))
+        if info is None:
+            return
+
+        if _owned_by_run(info=info, run_id=run_id) is True:
+            primitive.delete(name=name, namespace=namespace)
 
         return
 

@@ -37,6 +37,17 @@ from ccai.provisioning.venues.coreweave.cwerrors import (
 
 from ccai.interfaces.vpnjoinspec import VPNJoinSpec
 
+from ccai.interop.kubernetes.exceptions.kuberneteserrors import (
+    KubernetesResourceNotFoundError
+)
+from ccai.interop.kubernetes.workload.deploymentprimitive import (
+    DeploymentPrimitive
+)
+
+from ccai.provisioning.venues.coreweave.cwmanifestrenderer import (
+    RUN_ID_LABEL
+)
+
 from ccai.tests.provisioning.venues.coreweave.testsupport import (
     FakeNodePool, MockCoreweaveClient, MockKubernetesClient,
     MockVpnControlPlane, make_gpu_job, make_provisioner, make_service,
@@ -58,6 +69,42 @@ class _RefusingMintCoreweaveClient(MockCoreweaveClient):
         """
         self.mint_aspects.append(aspects)
         raise RuntimeError("kubeconfig mint refused by the test double")
+
+
+class _RecordingPrimitiveWrapper:
+    """
+        Wraps a mock primitive and records every applied spec.
+    """
+
+    def __init__(self, inner: Any) -> None:
+        self._inner = inner
+        self.specs = []
+        return
+
+    def apply(self, *, spec: Any, namespace: str = "default",
+              aspects: Any = None) -> Any:
+        self.specs.append(spec)
+        rtnval = self._inner.apply(spec=spec, namespace=namespace,
+                                   aspects=aspects)
+        return rtnval
+
+    def __getattr__(self, name: str) -> Any:
+        rtnval = getattr(self._inner, name)
+        return rtnval
+
+
+class _AbsentNamespaces:
+    """
+        A namespace primitive whose namespace is gone, raising what
+        interop-kubernetes 1.3.0 raises for an absent object.
+    """
+
+    def get(self, *, name: str, aspects: Any = None) -> Any:
+        raise KubernetesResourceNotFoundError(
+            "absent", status_code=404, detail="namespaces not found")
+
+    def delete(self, *, name: str, aspects: Any = None) -> None:
+        return None
 
 
 def _unminted_provisioner(*, cw: MockCoreweaveClient
@@ -114,14 +161,32 @@ def test_validate_rejects_slurm_without_sunk():
     return
 
 
-def test_validate_accepts_slurm_with_sunk():
+def test_validate_rejects_sunk_until_implemented():
     """
-        A SLURM venue with ``sub_mode='sunk'`` is accepted.
+        MYT-077 (D42 P4): ``sub_mode='sunk'`` is rejected at validate until
+        interop-kubernetes offers the DaemonSet apply the bundle needs.
     """
     spec = make_spec(jobs=[make_gpu_job()], sub_mode="sunk")
     provisioner = make_provisioner(spec=spec, venue=make_slurm_venue())
-    result = provisioner.validate()
-    assert result.ok is True
+    with testbase.raises(CwValidationError) as caught:
+        provisioner.validate()
+    assert "sunk" in str(caught.exception)
+    return
+
+
+def test_validate_rejects_vpn_joins_until_implemented():
+    """
+        MYT-407 (D42 P4): ``vpn_joins`` are rejected at validate because no
+        sidecar or auth key is wired into the rendered workloads.
+    """
+    vpn_join = VPNJoinSpec(provider="tailscale",
+                           control_plane_credential="ts-cred",
+                           hostname_template="trainer")
+    spec = make_spec(jobs=[make_gpu_job()], vpn_joins={"trainer": vpn_join})
+    provisioner = make_provisioner(spec=spec)
+    with testbase.raises(CwValidationError) as caught:
+        provisioner.validate()
+    assert "trainer" in str(caught.exception)
     return
 
 
@@ -286,18 +351,40 @@ def test_apply_is_idempotent():
     return
 
 
-def test_apply_sunk_sub_mode_renders_bundle():
+def test_apply_sunk_sub_mode_creates_nothing():
     """
-        ``sub_mode='sunk'`` apply realises the Sunk manifest bundle.
+        MYT-077: ``sub_mode='sunk'`` apply refuses before touching the cluster
+        instead of reporting a bundle it never created.
     """
+    kube = MockKubernetesClient()
     spec = make_spec(jobs=[make_gpu_job()], sub_mode="sunk")
-    provisioner = make_provisioner(spec=spec, venue=make_slurm_venue())
-    result = provisioner.apply()
+    provisioner = make_provisioner(spec=spec, venue=make_slurm_venue(),
+                                   kubernetes_client=kube)
+    with testbase.raises(CwValidationError):
+        provisioner.apply()
+    assert len(kube._store) == 0
+    return
 
-    names = [r.name for r in result.created]
-    assert "sunk-slurmctld" in names
-    assert "sunk-slurmd" in names
-    assert "sunk-mysql" in names
+
+def test_service_selector_matches_deployment_pod_labels():
+    """
+        MYT-078: the Service selector selects the labels the Deployment's
+        pods carry (run-id label plus the interop spec-name label).
+    """
+    kube = MockKubernetesClient()
+    kube.deployments = _RecordingPrimitiveWrapper(kube.deployments)
+    kube.services = _RecordingPrimitiveWrapper(kube.services)
+    provisioner = make_provisioner(
+        spec=make_spec(services=[make_service(name="api")]),
+        kubernetes_client=kube)
+    provisioner.apply()
+
+    dep_spec = kube.deployments.specs[0]
+    svc_spec = kube.services.specs[0]
+    pod_labels = DeploymentPrimitive(client=None).managed_labels(
+        spec_name=dep_spec.name, extra=dep_spec.labels)
+    for key, value in svc_spec.selector.items():
+        assert pod_labels.get(key) == value, (key, value, pod_labels)
     return
 
 
@@ -357,9 +444,10 @@ def test_destroy_defaults_to_confirm_false():
 
 def test_destroy_deregisters_recorded_vpn_devices():
     """
-        Regression for PV-H5: ``apply`` records every VPN-joined workload's
-        device id and ``destroy`` de-registers each recorded id — the
-        cleanup path is no longer dead code.
+        Regression for PV-H5: ``destroy`` de-registers the device of every
+        VPN-joined workload, resolved durably from the control plane by the
+        workload-name hostname. (apply refuses vpn_joins since MYT-407, so
+        the device stands in for one joined by an earlier release.)
     """
     vpn_join = VPNJoinSpec(provider="tailscale",
                            control_plane_credential="ts-cred",
@@ -368,15 +456,11 @@ def test_destroy_deregisters_recorded_vpn_devices():
                      vpn_joins={"trainer": vpn_join})
     vpn = MockVpnControlPlane()
     provisioner = make_provisioner(spec=spec, vpn_control_plane=vpn)
-    provisioner.apply()
-
-    recorded = provisioner.registered_vpn_devices
-    assert len(recorded) == 1
 
     # The workload joined the tailnet under its workload-name hostname;
     # register the matching control-plane device so destroy resolves the real
     # device id durably rather than from apply-process state.
-    vpn.register_device(device_id="dev-real-1", hostname=recorded[0])
+    vpn.register_device(device_id="dev-real-1", hostname="trainer")
 
     provisioner.destroy(aspects=_Confirm())
     assert vpn.deleted_devices == ["dev-real-1"]
@@ -404,7 +488,6 @@ def test_destroy_sunk_tears_down_the_bundle():
     spec = make_spec(jobs=[make_gpu_job()], sub_mode="sunk")
     provisioner = make_provisioner(spec=spec, venue=make_slurm_venue(),
                                    kubernetes_client=kube)
-    provisioner.apply()
 
     # Re-render the bundle and seed the cluster store so destroy has
     # something concrete to tear down.
@@ -430,6 +513,39 @@ def test_destroy_sunk_tears_down_the_bundle():
     for primitive, name in seeded:
         with testbase.raises(KeyError):
             primitive.get(name=name, namespace="default")
+    return
+
+
+def test_destroy_with_absent_namespace_is_idempotent():
+    """
+        MYT-407: destroy after the namespace is gone does not raise the
+        interop's KubernetesResourceNotFoundError.
+    """
+    kube = MockKubernetesClient()
+    kube.namespaces = _AbsentNamespaces()
+    provisioner = make_provisioner(spec=make_spec(jobs=[make_gpu_job()]),
+                                   kubernetes_client=kube)
+    provisioner.destroy(aspects=_Confirm())
+    return
+
+
+def test_destroy_keeps_a_same_named_job_of_another_run():
+    """
+        MYT-407: destroy deletes a workload only when it carries this run's
+        run-id label.
+    """
+    kube = MockKubernetesClient()
+    other = make_provisioner(spec=make_spec(jobs=[make_gpu_job()]),
+                             kubernetes_client=kube)
+    other.apply()
+    foreign = kube.jobs.get(name="trainer")
+    foreign.labels[RUN_ID_LABEL] = "another-run"
+
+    provisioner = make_provisioner(spec=make_spec(jobs=[make_gpu_job()]),
+                                   kubernetes_client=kube)
+    provisioner.destroy(aspects=_Confirm())
+
+    assert kube.jobs.get(name="trainer") is foreign
     return
 
 

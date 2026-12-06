@@ -13,6 +13,7 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -97,7 +98,8 @@ class NicManager:
     def ensure(self, *, instance_name: str, resource_group: str,
                location: str, subnet_id: str, public_ip_id: Optional[str],
                run_id: str, default_tags: List[Dict[str, str]],
-               aspects: Any) -> ProvisionedResource:
+               aspects: Any,
+               nsg_id: Optional[str] = None) -> ProvisionedResource:
         """
             Match-then-act create-or-reuse for a VM NIC.
 
@@ -109,6 +111,8 @@ class NicManager:
             :param run_id: Run identifier (used for owner tagging).
             :param default_tags: Venue default tags.
             :param aspects: Aspects.
+            :param nsg_id: The instance's NSG id, associated with this NIC
+                           only (MYT-225), or None.
 
             :returns: A ProvisionedResource describing the NIC.
         """
@@ -124,7 +128,9 @@ class NicManager:
                 "private_ip_allocation_method": "Dynamic",
             }
             if public_ip_id is not None and len(public_ip_id) > 0:
-                ip_config["public_ip_address"] = {"id": public_ip_id}
+                # MYT-159: the public IP goes with the VM.
+                ip_config["public_ip_address"] = {"id": public_ip_id,
+                                                  "delete_option": "Delete"}
 
             tags = azure_tags_for(run_id=run_id, resource_name=nic_name,
                                   resource_kind=self.KIND,
@@ -134,6 +140,8 @@ class NicManager:
                 "ip_configurations": [ip_config],
                 "tags": tags,
             }
+            if nsg_id is not None and len(nsg_id) > 0:
+                params["network_security_group"] = {"id": nsg_id}
             poller = client.network_interfaces.begin_create_or_update(
                 resource_group_name=resource_group,
                 network_interface_name=nic_name,
@@ -148,6 +156,8 @@ class NicManager:
         attributes["nic_name"] = nic_name
         attributes["resource_group"] = resource_group
         attributes["subnet_id"] = subnet_id
+        if nsg_id is not None and len(nsg_id) > 0:
+            attributes["nsg_id"] = nsg_id
 
         rtnval = ProvisionedResource(
             kind=self.KIND, name=nic_name,
@@ -202,18 +212,23 @@ class NicManager:
         return rtnval
 
     def destroy(self, *, resource_group: str,
-                run_id: str, aspects: Any) -> List[str]:
+                run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned NIC in the ResourceGroup for the run.
 
             :param resource_group: ResourceGroup name.
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the delete pollers).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed NIC names.
         """
         client = self._network()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="azure")
         try:
             listing = list(client.network_interfaces.list(
                 resource_group_name=resource_group
@@ -233,16 +248,19 @@ class NicManager:
                                   run_id=run_id):
                 continue
             nic_name = getattr(nic, "name", "")
-            try:
-                client.network_interfaces.begin_delete(
-                    resource_group_name=resource_group,
-                    network_interface_name=nic_name,
-                )
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, nic_name),
+                func=lambda nic_name=nic_name: resolve_poller(
+                    poller=client.network_interfaces.begin_delete(
+                        resource_group_name=resource_group,
+                        network_interface_name=nic_name,
+                    ),
+                    aspects=aspects,
+                    description="delete {} {}".format(self.KIND, nic_name)))
+            if done:
                 deleted.append(nic_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval

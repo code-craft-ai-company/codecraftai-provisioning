@@ -10,7 +10,7 @@ __author__ = "Myron Walker"
 __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
-
+import os
 
 from typing import Any, Dict, List, Optional
 
@@ -20,6 +20,13 @@ from ccai.provisioning.model.cloud.provisionedresource import (
 from ccai.provisioning.model.cloud.storageclass import StorageClass
 from ccai.provisioning.venues.nebius.nebiusgpucluster import (
     NebiusGpuCluster
+)
+from ccai.provisioning.venues.nebius.nebiuserrors import (
+    NebiusValidationError
+)
+from ccai.provisioning.venues.nebius.nebiusownership import (
+    require_run_owned, run_key_name, run_vpc_name, sg_references,
+    translate_rules, wait_for_task
 )
 from ccai.provisioning.venues.nebius.nebiusspec import NebiusSpec
 
@@ -42,6 +49,33 @@ def map_storage_class(*, storage_class: StorageClass) -> str:
         :returns: Nebius disk type string.
     """
     rtnval = _STORAGE_CLASS_MAP.get(storage_class, "network-ssd")
+    return rtnval
+
+
+def _resolve_reference(*, ids: Dict[str, str], name: Optional[str],
+                       kind: str, referrer: str) -> str:
+    """
+        Resolve a neutral reference to the Nebius id applied for it.
+
+        :param ids: Neutral name -> Nebius id for the referenced kind.
+        :param name: The referenced neutral name.
+        :param kind: The referenced kind, for the error message.
+        :param referrer: The referring resource, for the error message.
+
+        :returns: The Nebius id.
+
+        :raises: NebiusValidationError when the reference does not resolve
+            (a spec that skipped validate, e.g. a mistyped name).
+    """
+    rtnval = ids.get(name, None) if name is not None else None
+    if rtnval is None:
+        err_msg_lines = ["A Nebius resource references an undeclared {}."
+                         .format(kind)]
+        err_msg_lines.append("RESOURCE: {}".format(referrer))
+        err_msg_lines.append("REFERENCE: {}".format(name))
+        err_msg_lines.append("DECLARED: {}".format(", ".join(sorted(ids))))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise NebiusValidationError(err_msg)
     return rtnval
 
 
@@ -121,38 +155,50 @@ class NebiusApplyStages:
         created: List[ProvisionedResource] = []
         skipped: List[str] = []
 
+        # VPCs: an owned VPC (current or legacy name, matched by the run-id
+        # label) is reused; a new one gets a run-scoped name.  vpcs.create is
+        # idempotent by name, so what it returns must carry this run's label.
         vpc_ids: Dict[str, str] = {}
         existing_vpcs = self._client.vpcs.list(project_id=spec.parent_id,
                                                aspects=aspects)
         for net in spec.networks:
-            existed = self._find_owned(records=existing_vpcs, run_id=run_id,
-                                       resource_name=net.name) is not None
+            found = self._find_owned(records=existing_vpcs, run_id=run_id,
+                                     resource_name=net.name)
+            if found is not None:
+                vpc_ids[net.name] = found.id
+                skipped.append(net.name)
+                continue
             labels = self._labels.base_labels(
                 run_id=run_id, resource_name=net.name,
                 resource_kind="network", extra=dict(net.tags),
             )
-            vpc_spec = NebiusVpcSpec(parent_id=spec.parent_id, name=net.name,
-                                     ipv4_cidr_block=net.cidr, labels=labels)
-            vpc = self._client.vpcs.create(spec=vpc_spec, aspects=aspects)
+            vpc_spec = NebiusVpcSpec(
+                parent_id=spec.parent_id,
+                name=run_vpc_name(network_name=net.name, run_id=run_id),
+                ipv4_cidr_block=net.cidr, labels=labels)
+            vpc = require_run_owned(
+                record=self._client.vpcs.create(spec=vpc_spec,
+                                                aspects=aspects),
+                run_id=run_id, kind="vpc")
             vpc_ids[net.name] = vpc.id
-            if existed:
-                skipped.append(net.name)
-            else:
-                created.append(ProvisionedResource(
-                    kind="network", name=net.name, venue_id=vpc.id,
-                    attributes={"vpc_id": vpc.id, "cidr": net.cidr},
-                ))
+            created.append(ProvisionedResource(
+                kind="network", name=net.name, venue_id=vpc.id,
+                attributes={"vpc_id": vpc.id, "cidr": net.cidr},
+            ))
 
         subnet_ids: Dict[str, str] = {}
         for subnet in spec.subnets:
-            vpc_id = vpc_ids.get(subnet.network, None)
-            if vpc_id is None:
-                continue
+            vpc_id = _resolve_reference(
+                ids=vpc_ids, name=subnet.network, kind="network",
+                referrer=subnet.name)
             existing_subnets = self._client.subnets.list(vpc_id=vpc_id,
                                                          aspects=aspects)
-            existed = self._find_owned(records=existing_subnets,
-                                       run_id=run_id,
-                                       resource_name=subnet.name) is not None
+            found = self._find_owned(records=existing_subnets, run_id=run_id,
+                                     resource_name=subnet.name)
+            if found is not None:
+                subnet_ids[subnet.name] = found.id
+                skipped.append(subnet.name)
+                continue
             labels = self._labels.base_labels(
                 run_id=run_id, resource_name=subnet.name,
                 resource_kind="subnet", extra=dict(subnet.tags),
@@ -162,65 +208,91 @@ class NebiusApplyStages:
                 ipv4_cidr_block=subnet.cidr, zone_id=subnet.zone,
                 labels=labels,
             )
-            created_subnet = self._client.subnets.create(spec=subnet_spec,
-                                                         aspects=aspects)
+            created_subnet = require_run_owned(
+                record=self._client.subnets.create(spec=subnet_spec,
+                                                   aspects=aspects),
+                run_id=run_id, kind="subnet")
             subnet_ids[subnet.name] = created_subnet.id
-            if existed:
-                skipped.append(subnet.name)
-            else:
-                created.append(ProvisionedResource(
-                    kind="subnet", name=subnet.name,
-                    venue_id=created_subnet.id,
-                    attributes={"subnet_id": created_subnet.id,
-                                "cidr": subnet.cidr},
-                ))
+            created.append(ProvisionedResource(
+                kind="subnet", name=subnet.name,
+                venue_id=created_subnet.id,
+                attributes={"subnet_id": created_subnet.id,
+                            "cidr": subnet.cidr},
+            ))
 
+        # Security groups carry the declared rules.  A rule naming another
+        # group needs that group's id, so groups are ensured first and the
+        # rules are set (or corrected) once every id is known.
         sg_ids: Dict[str, str] = {}
+        sg_records: Dict[str, Any] = {}
         for sg in spec.security_groups:
-            vpc_id = vpc_ids.get(sg.network, None)
-            if vpc_id is None:
-                continue
+            vpc_id = _resolve_reference(
+                ids=vpc_ids, name=sg.network, kind="network",
+                referrer=sg.name)
             existing_sgs = self._client.security_groups.list(vpc_id=vpc_id,
                                                              aspects=aspects)
-            existed = self._find_owned(records=existing_sgs, run_id=run_id,
-                                       resource_name=sg.name) is not None
+            found = self._find_owned(records=existing_sgs, run_id=run_id,
+                                     resource_name=sg.name)
+            if found is not None:
+                sg_ids[sg.name] = found.id
+                sg_records[sg.name] = found
+                skipped.append(sg.name)
+                continue
             labels = self._labels.base_labels(
                 run_id=run_id, resource_name=sg.name,
                 resource_kind="security_group", extra=dict(sg.tags),
             )
+            ingress: Optional[List[Dict[str, Any]]] = None
+            egress: Optional[List[Dict[str, Any]]] = None
+            if len(sg_references(sg=sg)) == 0:
+                ingress, egress = translate_rules(sg=sg, sg_ids={})
             sg_spec = NebiusSecurityGroupSpec(
                 vpc_id=vpc_id, name=sg.name, labels=labels,
+                ingress_rules=ingress, egress_rules=egress,
             )
-            created_sg = self._client.security_groups.create(spec=sg_spec,
-                                                             aspects=aspects)
+            created_sg = require_run_owned(
+                record=self._client.security_groups.create(spec=sg_spec,
+                                                           aspects=aspects),
+                run_id=run_id, kind="security_group")
             sg_ids[sg.name] = created_sg.id
-            if existed:
-                skipped.append(sg.name)
-            else:
-                created.append(ProvisionedResource(
-                    kind="sg", name=sg.name, venue_id=created_sg.id,
-                    attributes={"sg_id": created_sg.id},
-                ))
+            sg_records[sg.name] = created_sg
+            created.append(ProvisionedResource(
+                kind="sg", name=sg.name, venue_id=created_sg.id,
+                attributes={"sg_id": created_sg.id},
+            ))
 
+        for sg in spec.security_groups:
+            for referenced in sg_references(sg=sg):
+                _resolve_reference(ids=sg_ids, name=referenced,
+                                   kind="security group", referrer=sg.name)
+            ingress, egress = translate_rules(sg=sg, sg_ids=sg_ids)
+            record = sg_records[sg.name]
+            current_ingress = getattr(record, "ingress_rules", None) or []
+            current_egress = getattr(record, "egress_rules", None) or []
+            if current_ingress != ingress or current_egress != egress:
+                self._client.security_groups.set_rules(
+                    sg_id=record.id, ingress=ingress, egress=egress,
+                    aspects=aspects)
+
+        # SSH keys are account-wide and unlabelled: each is registered under
+        # a run-scoped name, so destroy removes only keys this run added.
         keypair_ids: Dict[str, str] = {}
         existing_keys = self._client.ssh_keys.list(aspects=aspects)
+        existing_key_names = set(key.name for key in existing_keys)
         for kp in spec.keypairs:
-            existed = False
-            for key in existing_keys:
-                if key.name == kp.name:
-                    existed = True
-                    break
+            key_name = run_key_name(keypair_name=kp.name, run_id=run_id)
             registered = self._client.ssh_keys.register(
-                name=kp.name, public_key=kp.public_key_material,
+                name=key_name, public_key=kp.public_key_material,
                 aspects=aspects,
             )
             keypair_ids[kp.name] = registered.id
-            if existed:
+            if key_name in existing_key_names:
                 skipped.append(kp.name)
             else:
                 created.append(ProvisionedResource(
                     kind="keypair", name=kp.name, venue_id=registered.id,
-                    attributes={"ssh_key_id": registered.id},
+                    attributes={"ssh_key_id": registered.id,
+                                "ssh_key_name": key_name},
                 ))
 
         rtnval = {
@@ -275,7 +347,9 @@ class NebiusApplyStages:
                 size_hint=inst.size, accelerators=inst.accelerators,
                 interconnect=inst.interconnect,
             )
-            subnet_id = subnet_ids.get(inst.subnet, None)
+            subnet_id = _resolve_reference(
+                ids=subnet_ids, name=inst.subnet, kind="subnet",
+                referrer=inst.name)
 
             found_vm = self._find_owned(records=existing_vms, run_id=run_id,
                                         resource_name=inst.name)
@@ -284,16 +358,18 @@ class NebiusApplyStages:
                 drifted = (existing_preset is not None
                            and existing_preset != preset)
                 confirm = getattr(aspects, "confirm", False)
-                if (drifted is True and confirm is True
-                        and subnet_id is not None):
+                if drifted is True and confirm is True:
                     # Preset/platform drift is realised UPDATE-by-recreate
                     # (Nebius has no in-place preset change): terminate the
                     # existing VM and relaunch below.  The provisioner already
                     # gates destructive apply on aspects.confirm; the drift+
                     # confirm+subnet guard here means a VM is never terminated
                     # unless it can be relaunched.
-                    self._client.vms.terminate(vm_id=found_vm.id,
-                                               aspects=aspects)
+                    terminate_handle = self._client.vms.terminate(
+                        vm_id=found_vm.id, aspects=aspects)
+                    wait_for_task(handle=terminate_handle,
+                                  action="terminate VM {} for recreate".format(
+                                      found_vm.id))
                 else:
                     # Idempotent re-apply: the VM already exists and has not
                     # drifted (or the change is not confirmed).  vms.launch has
@@ -303,9 +379,6 @@ class NebiusApplyStages:
                     skipped.append(inst.name)
                     continue
 
-            if subnet_id is None:
-                continue
-
             platform = self._resolver.platform_for_preset(preset=preset)
             image_id = self._resolver.image_to_id(
                 family=inst.image.family, version=inst.image.version,
@@ -314,9 +387,9 @@ class NebiusApplyStages:
 
             ssh_key_ids: List[str] = []
             if inst.keypair is not None:
-                key_id = keypair_ids.get(inst.keypair, None)
-                if key_id is not None:
-                    ssh_key_ids.append(key_id)
+                ssh_key_ids.append(_resolve_reference(
+                    ids=keypair_ids, name=inst.keypair, kind="key pair",
+                    referrer=inst.name))
 
             metadata: Dict[str, Any] = {}
             authkey = authkey_for(inst.name)
@@ -342,6 +415,8 @@ class NebiusApplyStages:
             )
             vm, handle = self._client.vms.launch(spec=vm_spec,
                                                  aspects=aspects)
+            wait_for_task(handle=handle,
+                          action="launch VM {}".format(inst.name))
             instance_ids[inst.name] = vm.id
 
             created.append(ProvisionedResource(
@@ -378,14 +453,20 @@ class NebiusApplyStages:
                 type=map_storage_class(storage_class=vol.storage_class),
                 labels=labels,
             )
+            target_id: Optional[str] = None
+            if vol.attached_to is not None:
+                target_id = _resolve_reference(
+                    ids=instance_ids, name=vol.attached_to, kind="instance",
+                    referrer=vol.name)
             disk, disk_handle = self._client.disks.create(spec=disk_spec,
                                                           aspects=aspects)
-            if vol.attached_to is not None:
-                target_id = instance_ids.get(vol.attached_to, None)
-                if target_id is not None:
-                    self._client.disks.attach(disk_id=disk.id,
-                                              instance_id=target_id,
-                                              aspects=aspects)
+            # The disk must be READY before it can be attached.
+            wait_for_task(handle=disk_handle,
+                          action="create disk {}".format(vol.name))
+            if target_id is not None:
+                self._client.disks.attach(disk_id=disk.id,
+                                          instance_id=target_id,
+                                          aspects=aspects)
             created.append(ProvisionedResource(
                 kind="volume", name=vol.name, venue_id=disk.id,
                 attributes={"disk_id": disk.id, "size_gb": vol.size_gb},
@@ -435,9 +516,9 @@ class NebiusApplyStages:
             mount_targets = sfs.mount_targets if sfs.mount_targets is not None else []
             for mount in mount_targets:
                 subnet_ref = mount.get("subnet", "") if isinstance(mount, dict) else getattr(mount, "subnet", "")
-                subnet_id = subnet_ids.get(subnet_ref, None)
-                if subnet_id is None:
-                    continue
+                subnet_id = _resolve_reference(
+                    ids=subnet_ids, name=subnet_ref, kind="subnet",
+                    referrer=sfs.name)
                 mount_path = mount.get("mount_path", None) if isinstance(mount, dict) else getattr(mount, "mount_path", None)
                 mt_spec = NebiusMountTargetSpec(
                     filesystem_id=existing_fs.id, subnet_id=subnet_id,

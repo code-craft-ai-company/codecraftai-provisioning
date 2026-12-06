@@ -17,7 +17,7 @@ from ccai.restclient.oracle.ocipagination import (
 
 import os
 
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from ccai.provisioning.model.cloud.cloudimage import CloudImage
 from ccai.provisioning.model.cloud.imagefamily import normalize_family
@@ -60,6 +60,29 @@ def os_name_for(*, family: str) -> str:
 
 
 
+def _matches_architecture(*, entry: Any, architecture: str) -> bool:
+    """
+        Report whether an OCI image entry is built for an architecture.
+
+        OCI platform images carry the architecture only in the display name:
+        Arm builds are named ``...-aarch64-...``; x86_64 builds carry no
+        marker.
+
+        :param entry: The OCI image summary.
+        :param architecture: The canonical architecture (``x86_64`` /
+            ``arm64``).
+
+        :returns: ``True`` when the entry is built for ``architecture``.
+    """
+    display_name = getattr(entry, "display_name", None) or ""
+    is_arm_build = "aarch64" in display_name.lower()
+    if architecture == "arm64":
+        rtnval = is_arm_build
+        return rtnval
+    rtnval = not is_arm_build
+    return rtnval
+
+
 class ImageResolver:
     """
         Resolver from a venue-neutral :class:`CloudImage` to an OCI image
@@ -87,11 +110,17 @@ class ImageResolver:
         rtnval = self._session_factory.client(service_name="compute")
         return rtnval
 
-    def resolve(self, *, image: CloudImage) -> str:
+    def resolve(self, *, image: CloudImage,
+                shape: Optional[str] = None) -> str:
         """
             Resolve the OCI image OCID for the given CloudImage.
 
+            The newest image built for the CloudImage's architecture is
+            chosen; when the launch shape is known the listing is limited
+            to images compatible with it.
+
             :param image: The neutral CloudImage.
+            :param shape: Optional OCI shape the image will be launched on.
 
             :returns: The OCI image OCID string.
             :raises: OciValidationError
@@ -106,6 +135,8 @@ class ImageResolver:
         list_kwargs["operating_system_version"] = image.version
         list_kwargs["sort_by"] = "TIMECREATED"
         list_kwargs["sort_order"] = "DESC"
+        if shape is not None and len(shape) > 0:
+            list_kwargs["shape"] = shape
 
         try:
             response = list_call_get_all_results(client.list_images, **list_kwargs)
@@ -118,15 +149,22 @@ class ImageResolver:
             raise OciValidationError(err_msg) from None
 
         entries = response.data
-        if entries is not None and len(entries) > 0:
-            rtnval = getattr(entries[0], "id", "")
-            if rtnval is not None and len(rtnval) > 0:
-                return rtnval
+        if entries is not None:
+            for entry in entries:
+                if _matches_architecture(entry=entry,
+                                         architecture=image.architecture
+                                         ) is False:
+                    continue
+                rtnval = getattr(entry, "id", "")
+                if rtnval is not None and len(rtnval) > 0:
+                    return rtnval
 
         err_msg_lines = ["OCI ImageResolver could not resolve a CloudImage."]
         err_msg_lines.append("FAMILY: {}".format(image.family))
         err_msg_lines.append("VERSION: {}".format(image.version))
         err_msg_lines.append("ARCH: {}".format(image.architecture))
         err_msg_lines.append("OS_NAME: {}".format(os_name))
+        if shape is not None:
+            err_msg_lines.append("SHAPE: {}".format(shape))
         err_msg = os.linesep.join(err_msg_lines)
         raise OciValidationError(err_msg)

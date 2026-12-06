@@ -15,12 +15,14 @@ __credits__ = []
 import json
 import os
 
-from typing import Any, List
+from typing import Any, List, Optional
 
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
-from ccai.provisioning.venues.lambdalabs.llnaming import run_id_short
+from ccai.provisioning.venues.lambdalabs.llownership import (
+    match_run_records
+)
 from ccai.provisioning.venues.lambdalabs.llsidecartag import LlSidecarTag
 
 
@@ -31,9 +33,9 @@ class LlInventory:
     """
         Enumerates the Lambda Labs resources owned by a provisioning run.
 
-        Run ownership is decided by the venue-side instance name suffix
-        ``-<run-id-short>``; the neutral tag list is recovered from the
-        sidecar tag store.
+        Run ownership is decided by :mod:`llownership` (run-scoped names, or
+        ids the run's sidecar recorded); the neutral tag list is recovered
+        from the sidecar tag store.
     """
 
     def __init__(self, *, client: Any,
@@ -48,24 +50,28 @@ class LlInventory:
         self._output_root = output_root
         return
 
-    def list_run(self, *, run_id: str, aspects: Any
-                 ) -> List[ProvisionedResource]:
+    def list_run(self, *, run_id: str, aspects: Any,
+                 spec: Optional[Any] = None) -> List[ProvisionedResource]:
         """
             Enumerate every run-owned instance and cluster.
 
             :param run_id: The provisioning run id.
             :param aspects: Behaviour control for the interop client.
+            :param spec: The :class:`LambdalabsSpec` (run-scoped names), or
+                ``None`` to list only the ids the run's sidecar recorded.
 
             :returns: A list of :class:`ProvisionedResource` records.
         """
-        suffix = "-" + run_id_short(run_id=run_id)
         sidecar = LlSidecarTag(runid=run_id, output_root=self._output_root)
+        recorded_ids = set(sidecar.all_instance_ids())
 
         out: List[ProvisionedResource] = []
 
-        for instance in self._client.list_instances(aspects=aspects):
-            if not instance.name.endswith(suffix):
-                continue
+        instances = self._client.list_instances(aspects=aspects)
+        for match in match_run_records(spec=spec, run_id=run_id,
+                                       records=instances,
+                                       recorded_ids=recorded_ids):
+            instance = match.record
             tags = sidecar.read(instance_id=instance.identifier)
             out.append(ProvisionedResource(
                 kind="instance", name=instance.name,
@@ -77,9 +83,11 @@ class LlInventory:
                 tags=tags,
             ))
 
-        for cluster in self._client.list_clusters(aspects=aspects):
-            if not cluster.name.endswith(suffix):
-                continue
+        clusters = self._client.list_clusters(aspects=aspects)
+        for match in match_run_records(spec=spec, run_id=run_id,
+                                       records=clusters,
+                                       recorded_ids=recorded_ids):
+            cluster = match.record
             tags = sidecar.read(instance_id=cluster.identifier)
             out.append(ProvisionedResource(
                 kind="cluster", name=cluster.name,

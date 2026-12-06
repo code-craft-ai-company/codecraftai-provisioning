@@ -11,8 +11,12 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import os
+
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.azure.azureerrors import AzureValidationError
 from ccai.provisioning.model.cloud.cloudsecuritygroup import (
     CloudSecurityGroup
 )
@@ -48,11 +52,57 @@ def _protocol_to_azure(*, protocol: str) -> str:
     """
         Map a neutral protocol string to the Azure NSG protocol form.
 
+        Fails closed (MYT-226): a protocol the NSG cannot express (icmpv6
+        has no NSG selector) raises instead of widening to "*".
+
         :param protocol: Neutral protocol (tcp, udp, icmp, all).
 
         :returns: Azure NSG protocol string.
+
+        :raises: AzureValidationError for an unsupported protocol.
     """
-    rtnval = _PROTOCOL_MAP.get(protocol, "*")
+    rtnval = _PROTOCOL_MAP.get(protocol, None)
+    if rtnval is None:
+        err_msg_lines = ["Azure NSG rules cannot express this protocol."]
+        err_msg_lines.append("PROTOCOL: {}".format(protocol))
+        err_msg_lines.append("SUPPORTED: {}".format(
+            ", ".join(sorted(_PROTOCOL_MAP.keys()))))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise AzureValidationError(err_msg)
+    return rtnval
+
+
+def nsg_rule_errors(*, security_group: Any) -> List[Dict[str, str]]:
+    """
+        Validate-time check of the rules of one security group against what
+        an Azure NSG can express (MYT-226, MYT-276).
+
+        :param security_group: A CloudSecurityGroup.
+
+        :returns: Error records ``{"resource", "error"}``.
+    """
+    errors: List[Dict[str, str]] = []
+    rules = list(security_group.ingress_rules or []) + \
+        list(security_group.egress_rules or [])
+    for rule in rules:
+        if rule.protocol not in _PROTOCOL_MAP:
+            errors.append({
+                "resource": security_group.name,
+                "error": ("Azure NSG rules cannot express protocol {!r} "
+                          "(supported: {}).").format(
+                              rule.protocol,
+                              ", ".join(sorted(_PROTOCOL_MAP.keys()))),
+            })
+        peer_group = getattr(rule, "source_sg", None) or \
+            getattr(rule, "dest_sg", None)
+        if peer_group is not None and len(peer_group) > 0:
+            errors.append({
+                "resource": security_group.name,
+                "error": ("Security-group references (source_sg/dest_sg "
+                          "{!r}) are not supported on venue azure; use "
+                          "CIDRs.").format(peer_group),
+            })
+    rtnval = errors
     return rtnval
 
 
@@ -295,18 +345,23 @@ class NsgManager:
         return rtnval
 
     def destroy(self, *, resource_group: str,
-                run_id: str, aspects: Any) -> List[str]:
+                run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned NSG in the ResourceGroup for the run.
 
             :param resource_group: ResourceGroup name.
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the delete pollers).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed NSG names.
         """
         client = self._network()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="azure")
         try:
             listing = list(client.network_security_groups.list(
                 resource_group_name=resource_group
@@ -326,17 +381,20 @@ class NsgManager:
                                   run_id=run_id):
                 continue
             nsg_name = getattr(nsg, "name", "")
-            try:
-                client.network_security_groups.begin_delete(
-                    resource_group_name=resource_group,
-                    network_security_group_name=nsg_name,
-                )
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, nsg_name),
+                func=lambda nsg_name=nsg_name: resolve_poller(
+                    poller=client.network_security_groups.begin_delete(
+                        resource_group_name=resource_group,
+                        network_security_group_name=nsg_name,
+                    ),
+                    aspects=aspects,
+                    description="delete {} {}".format(self.KIND, nsg_name)))
+            if done:
                 deleted.append(nsg_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

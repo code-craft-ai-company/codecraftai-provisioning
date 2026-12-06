@@ -41,10 +41,19 @@ from ccai.provisioning.venues.libvirt.lverrors import (
     ConfirmationRequiredError, LvValidationError
 )
 from ccai.provisioning.venues.libvirt.lvinventory import LvInventory
+from ccai.provisioning.venues.libvirt.lvmetadatatranslator import (
+    LvMetadataTranslator
+)
+from ccai.provisioning.venues.libvirt.lvnaming import is_legacy_run
 from ccai.provisioning.venues.libvirt.lvplanbuilder import LvPlanBuilder
 from ccai.provisioning.venues.libvirt.lvseedisobuilder import (
     LvSeedIsoBuilder
 )
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, unsupported_feature_error, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
 
 
 class LibvirtCloudProvisioner(CloudProvisioner):
@@ -153,6 +162,7 @@ class LibvirtCloudProvisioner(CloudProvisioner):
         self._validate_unsupported_kinds(spec=spec, errors=errors,
                                          warnings=warnings)
         self._validate_instances(spec=spec, errors=errors)
+        self._validate_bootstrap(spec=spec, errors=errors)
 
         if len(errors) > 0:
             err_msg_lines = [
@@ -224,6 +234,42 @@ class LibvirtCloudProvisioner(CloudProvisioner):
             })
         return
 
+    def _validate_bootstrap(self, *, spec: LibvirtSpec,
+                            errors: List[Dict[str, Any]]) -> None:
+        """
+            Append errors for bootstrap the venue cannot deliver: a
+            cloud-init seed without a volume-upload route (MYT-084, D42),
+            vpn joins without a control plane (MYT-081), Twingate joins and
+            REACQUIRE preemption (D42 P4).
+
+            :param spec: The :class:`LibvirtSpec`.
+            :param errors: The accumulating error list.
+
+            :returns: ``None``.
+        """
+        for name in self._apply_stages.check_seed_route(spec=spec):
+            errors.append(unsupported_feature_error(
+                resource=name, venue_name=self.VENUE_NAME,
+                feature="A cloud-init seed (SSH keys, vpn_join, Python "
+                        "environments or a user-data script)",
+                hint="The seed ISO is built locally and must be uploaded "
+                     "into the cloud-init pool; codecraftai-interop-libvirt "
+                     "offers no volume upload yet (upstream follow-up)."))
+        for instance in spec.instances:
+            if instance.vpn_join is not None \
+                    and self._vpn_control_plane is None:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("vpn_join declared but no VPN control plane "
+                              "is configured to mint its auth key."),
+                })
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name=self.VENUE_NAME))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name=self.VENUE_NAME))
+        return
+
     def _validate_instances(self, *, spec: LibvirtSpec,
                             errors: List[Dict[str, Any]]) -> None:
         """
@@ -286,6 +332,7 @@ class LibvirtCloudProvisioner(CloudProvisioner):
             :returns: A :class:`ProvisioningPlan`.
         """
         run_id = self._run_id(aspects=aspects)
+        self._select_naming(run_id=run_id, aspects=aspects)
         rtnval = self._plan_builder.plan(spec=self._spec, run_id=run_id,
                                          aspects=aspects)
         return rtnval
@@ -317,6 +364,7 @@ class LibvirtCloudProvisioner(CloudProvisioner):
 
         run_id = self._run_id(aspects=aspects)
         self._last_run_id = run_id
+        self._select_naming(run_id=run_id, aspects=aspects)
 
         plan = self._plan_builder.plan(spec=self._spec, run_id=run_id,
                                        aspects=aspects)
@@ -334,6 +382,22 @@ class LibvirtCloudProvisioner(CloudProvisioner):
                 err_msg = os.linesep.join(err_msg_lines)
                 raise ConfirmationRequiredError(err_msg)
 
+        # Refuse before creating anything: a missing base image (MYT-421)
+        # or a seed the client cannot deliver (MYT-084).
+        self._apply_stages.check_base_images(spec=self._spec, aspects=aspects)
+        undeliverable = self._apply_stages.check_seed_route(spec=self._spec)
+        if len(undeliverable) > 0:
+            err_msg_lines = ["libvirt cannot deliver the cloud-init seed "
+                             "these instances need (no volume upload in "
+                             "the libvirt client); nothing was created."]
+            err_msg_lines.append("INSTANCES: {}".format(
+                ", ".join(undeliverable)))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise LvValidationError(err_msg)
+        authkey_for = mint_vpn_authkeys(
+            instances=self._spec.instances,
+            vpn_control_plane=self._vpn_control_plane, aspects=aspects)
+
         result = LvApplyResult()
 
         self._apply_stages.apply_networks_and_pools(
@@ -345,6 +409,7 @@ class LibvirtCloudProvisioner(CloudProvisioner):
         self._apply_stages.apply_domains(
             spec=self._spec, run_id=run_id, result=result,
             vpn_control_plane=self._vpn_control_plane, aspects=aspects,
+            authkey_for=authkey_for,
         )
 
         self._last_vpn_records = result.vpn_records
@@ -367,6 +432,7 @@ class LibvirtCloudProvisioner(CloudProvisioner):
             :returns: ``None``.
         """
         run_id = self._run_id(aspects=aspects)
+        self._select_naming(run_id=run_id, aspects=aspects)
         self._destroy_stages.destroy(
             spec=self._spec, run_id=run_id,
             vpn_records=self._last_vpn_records,
@@ -387,7 +453,9 @@ class LibvirtCloudProvisioner(CloudProvisioner):
             :returns: A list of :class:`ProvisionedResource` records.
         """
         run_id = self._run_id(aspects=aspects)
-        resources = self._inventory.list_run(run_id=run_id, aspects=aspects)
+        legacy = self._select_naming(run_id=run_id, aspects=aspects)
+        resources = self._inventory.list_run(run_id=run_id, aspects=aspects,
+                                             spec=self._spec, legacy=legacy)
         self._inventory.persist(run_id=run_id, resources=resources)
         rtnval = resources
         return rtnval
@@ -398,17 +466,35 @@ class LibvirtCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to
-            venue.
+            Resolve the run identifier from aspects (required).
+
+            The former ``libvirt-<venue>`` fallback made every run on a
+            venue share one name suffix (MYT-086, D42 P6).
 
             :param aspects: Aspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects carry no run id.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "libvirt-{}".format(self._venue.name)
+        rtnval = require_runid(aspects=aspects, venue_name=self._venue.name)
+        return rtnval
+
+    def _select_naming(self, *, run_id: str, aspects: Any) -> bool:
+        """
+            Select current or legacy (pre-1.4) venue-side names for this
+            operation, from the run's metadata-verified domains (D42 P1).
+
+            :param run_id: The provisioning run id.
+            :param aspects: Behaviour control for the interop client.
+
+            :returns: True when the run uses legacy names.
+        """
+        legacy = is_legacy_run(client=self._client, run_id=run_id,
+                               aspects=aspects,
+                               metadata_translator=LvMetadataTranslator())
+        self._plan_builder.set_legacy_names(legacy=legacy)
+        self._apply_stages.set_legacy_names(legacy=legacy)
+        self._destroy_stages.set_legacy_names(legacy=legacy)
+        rtnval = legacy
         return rtnval

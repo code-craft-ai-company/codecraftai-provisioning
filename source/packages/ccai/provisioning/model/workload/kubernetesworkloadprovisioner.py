@@ -12,6 +12,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import logging
 import os
 
 from typing import Any, List, Optional
@@ -43,10 +44,23 @@ from ccai.interfaces.workloadvenuekind import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 # The Kubernetes label key carrying the ccai run identifier on every
 # resource the provisioner realises, so inventory / destroy can scope to a
 # single run without false positives.
 RUN_ID_LABEL = "ccai.run-id"
+
+# The label marking a resource as created by codecraftai-provisioning.  A
+# namespace carrying it together with this run's RUN_ID_LABEL was created by
+# the run and is the only kind of namespace destroy deletes (MYT-397).
+MANAGED_BY_LABEL = "ccai.managed-by"
+MANAGED_BY_VALUE = "codecraftai-provisioning"
+
+# Namespaces destroy never deletes, whatever their labels.
+_PROTECTED_NAMESPACES = frozenset({"default", "kube-system", "kube-public",
+                                   "kube-node-lease"})
 
 
 class KubernetesWorkloadProvisioner(WorkloadProvisioner):
@@ -258,16 +272,23 @@ class KubernetesWorkloadProvisioner(WorkloadProvisioner):
         kube = self._kubernetes_client
         namespace = self._spec.namespace
         run_id = self._spec.run_id
-        run_labels = {RUN_ID_LABEL: run_id}
+        run_labels = {RUN_ID_LABEL: run_id, MANAGED_BY_LABEL: MANAGED_BY_VALUE}
 
         created: List[ProvisionedResource] = []
 
-        ns_info = kube.namespaces.apply(
-            spec=NamespaceSpec(name=namespace, labels=dict(run_labels)))
-        created.append(ProvisionedResource(kind="Namespace",
-                                           name=ns_info.name,
-                                           venue_id=ns_info.name,
-                                           attributes={}))
+        # An existing namespace (the run's own from an earlier apply, a
+        # foreign team namespace, or ``default``) is used as it is and never
+        # relabelled: relabelling would make a foreign namespace look owned
+        # and destroy would then delete it (MYT-397).
+        ns_existing = self._get_or_none(
+            getter=lambda: kube.namespaces.get(name=namespace))
+        if ns_existing is None:
+            ns_info = kube.namespaces.apply(
+                spec=NamespaceSpec(name=namespace, labels=dict(run_labels)))
+            created.append(ProvisionedResource(kind="Namespace",
+                                               name=ns_info.name,
+                                               venue_id=ns_info.name,
+                                               attributes={}))
 
         for job in self._spec.jobs:
             job_spec = JobSpec(name=job.name, image=job.image,
@@ -321,9 +342,11 @@ class KubernetesWorkloadProvisioner(WorkloadProvisioner):
 
             This hook runs only after the base
             :meth:`WorkloadProvisioner.destroy` confirm-gate (which defaults
-            ``aspects.confirm`` to ``False``) has passed.  The namespace that
-            :meth:`apply` created is deleted last so that ``destroy``
-            inverts ``apply`` (no orphaned namespace is left behind).
+            ``aspects.confirm`` to ``False``) has passed.  Only objects that
+            carry this run's ``ccai.run-id`` label are deleted.  The namespace
+            is deleted last, and only when :meth:`apply` created it (it
+            carries the managed-by and run-id labels) and it is not a
+            protected namespace such as ``default`` (MYT-397).
 
             :param aspects: Behaviour control (unused here; the confirm-gate
                 is enforced by the base class).
@@ -334,14 +357,68 @@ class KubernetesWorkloadProvisioner(WorkloadProvisioner):
         namespace = self._spec.namespace
 
         for service in self._spec.services:
-            kube.services.delete(name=service.name, namespace=namespace)
-            kube.deployments.delete(name=service.name, namespace=namespace)
+            self._delete_if_owned(
+                getter=lambda name=service.name: kube.services.get(
+                    name=name, namespace=namespace),
+                deleter=lambda name=service.name: kube.services.delete(
+                    name=name, namespace=namespace))
+            self._delete_if_owned(
+                getter=lambda name=service.name: kube.deployments.get(
+                    name=name, namespace=namespace),
+                deleter=lambda name=service.name: kube.deployments.delete(
+                    name=name, namespace=namespace))
 
         for job in self._spec.jobs:
-            kube.jobs.delete(name=job.name, namespace=namespace)
+            self._delete_if_owned(
+                getter=lambda name=job.name: kube.jobs.get(
+                    name=name, namespace=namespace),
+                deleter=lambda name=job.name: kube.jobs.delete(
+                    name=name, namespace=namespace))
 
-        kube.namespaces.delete(name=namespace)
+        # Only a namespace this run created (managed + run-id labels) is
+        # deleted, and never a protected one such as ``default``.
+        if namespace not in _PROTECTED_NAMESPACES:
+            self._delete_if_owned(
+                getter=lambda: kube.namespaces.get(name=namespace),
+                deleter=lambda: kube.namespaces.delete(name=namespace),
+                require_managed=True)
 
+        return
+
+    def _is_owned(self, *, info: Any, require_managed: bool) -> bool:
+        """
+            Whether a Kubernetes object carries this run's ownership labels.
+
+            :param info: The object info (anything with ``labels``).
+            :param require_managed: Also require the managed-by label.
+
+            :returns: True when the object belongs to this run.
+        """
+        labels = getattr(info, "labels", None) or {}
+        rtnval = labels.get(RUN_ID_LABEL, None) == self._spec.run_id
+        if rtnval and require_managed:
+            rtnval = labels.get(MANAGED_BY_LABEL, None) == MANAGED_BY_VALUE
+        return rtnval
+
+    def _delete_if_owned(self, *, getter: Any, deleter: Any,
+                         require_managed: bool = False) -> None:
+        """
+            Delete an object only when it exists and carries this run's
+            labels (MYT-397); a same-named object of another owner is left in
+            place.
+
+            :param getter: Zero-argument callable issuing the ``get``.
+            :param deleter: Zero-argument callable issuing the ``delete``.
+            :param require_managed: Also require the managed-by label.
+        """
+        info = self._get_or_none(getter=getter)
+        if info is None:
+            return
+        if not self._is_owned(info=info, require_managed=require_managed):
+            logger.info("Not deleting %r: it does not carry run %r's labels.",
+                        getattr(info, "name", "?"), self._spec.run_id)
+            return
+        deleter()
         return
 
     # ------------------------------------------------------------------
@@ -392,6 +469,33 @@ class KubernetesWorkloadProvisioner(WorkloadProvisioner):
     # Helpers
     # ------------------------------------------------------------------
 
+    def _get_or_none(self, *, getter: Any) -> Any:
+        """
+            Issue a ``get`` and map "not found" to None.
+
+            :param getter: A zero-argument callable issuing a ``get``.
+
+            :returns: The object info, or None when it does not exist.
+
+            :raises: anything other than
+                     ``KubernetesResourceNotFoundError`` (transport, auth,
+                     semantic) propagates.
+        """
+        require_venue_driver(venue="kubernetes",
+                             driver_module="ccai.interop.kubernetes",
+                             driver_distribution="codecraftai-interop-kubernetes")
+        from ccai.interop.kubernetes.exceptions.kuberneteserrors import (
+            KubernetesResourceNotFoundError
+        )
+        try:
+            rtnval = getter()
+        except KubernetesResourceNotFoundError:
+            # A 404 means the resource is absent (MYT-073).  Any other error
+            # must bubble rather than be reported as "absent" and trigger a
+            # spurious create.
+            rtnval = None
+        return rtnval
+
     def _resource_present(self, *, getter: Any) -> bool:
         """
             Probe whether a Kubernetes resource exists.
@@ -399,20 +503,11 @@ class KubernetesWorkloadProvisioner(WorkloadProvisioner):
             :param getter: A zero-argument callable issuing a ``get``.
 
             :returns: ``True`` when the resource exists, ``False`` when the
-                getter raises a lookup-style error (treated as absent).
+                getter raises ``KubernetesResourceNotFoundError``.
 
             :raises: SchemaSemanticError
         """
-        try:
-            getter()
-        except (LookupError, FileNotFoundError):
-            # A lookup-style failure means the resource is absent. Any other
-            # error (transport, auth, semantic) must bubble rather than be
-            # silently reported as "absent" and trigger a spurious create.
-            rtnval = False
-            return rtnval
-
-        rtnval = True
+        rtnval = self._get_or_none(getter=getter) is not None
         return rtnval
 
     def _first_port(self, *, service: Any) -> Optional[int]:

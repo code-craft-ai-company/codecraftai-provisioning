@@ -32,6 +32,8 @@ from ccai.provisioning.venues.linode.linodecloudprovisioner import (
     LinodeCloudProvisioner
 )
 
+from ccai.interfaces.ivpncontrolplane import VPNDeviceRecord
+
 from ccai.tests.provisioning.venues.linode._mocklinodeclient import MockLinodeClient
 from ccai.tests.provisioning.venues.linode._specfactory import basic_spec
 
@@ -61,6 +63,23 @@ class _RecordingVPN:
         self.minted_authkey: str = "tskey-test"
         self.minted_device_id: str = "device-abc"
         return
+
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects) -> str:
+        """
+            Mint an auth key (IVPNControlPlane.mint_authkey, MYT-081).
+        """
+        return self.minted_authkey
+
+    def list_devices(self, *, aspects) -> list:
+        """
+            List the device the spec's instance registers as
+            (``linode-{instance_name}`` -> ``linode-inst-a``), so destroy finds
+            it by hostname.
+        """
+        return [VPNDeviceRecord(device_id=self.minted_device_id,
+                                hostname="linode-inst-a",
+                                overlay_address=None)]
 
     def delete_device(self, *, device_id: str, aspects) -> None:
         """

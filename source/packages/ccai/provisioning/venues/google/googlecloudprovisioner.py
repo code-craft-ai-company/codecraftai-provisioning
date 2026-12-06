@@ -14,7 +14,7 @@ __credits__ = []
 import ipaddress
 import os
 
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Union
 
 from ccai.credentials.gcpserviceaccountkeycredential import (
     GcpServiceAccountKeyCredential
@@ -42,6 +42,12 @@ from ccai.provisioning.model.cloud.validationresult import ValidationResult
 from ccai.provisioning.model.cloud.acceleratornotofferederror import (
     AcceleratorNotOfferedOnVenueError
 )
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
 
 from ccai.provisioning.venues.google.gcperrors import GcpValidationError
@@ -61,10 +67,11 @@ from ccai.provisioning.venues.google.resources.diskmanager import (
 )
 from ccai.provisioning.venues.google.resources.dnsmanager import DnsManager
 from ccai.provisioning.venues.google.resources.firewallmanager import (
-    FirewallManager
+    FirewallManager, firewall_rule_errors, security_group_tag
 )
 from ccai.provisioning.venues.google.resources.instancemanager import (
-    InstanceManager, is_a3_machine_type
+    ATTACHABLE_GPU_TYPES, BUNDLED_GPU_FAMILIES, InstanceManager,
+    is_a3_machine_type
 )
 from ccai.provisioning.venues.google.resources.networkmanager import (
     NetworkManager
@@ -85,6 +92,10 @@ _UNSUPPORTED_FS_KINDS = frozenset({"WEKA", "VAST", "GPFS", "BEEGFS",
 
 _REJECTED_INTERCONNECTS = frozenset({"INFINIBAND_HDR", "INFINIBAND_NDR",
                                      "INFINIBAND_XDR", "OCI_RDMA"})
+
+# Kinds inventory() enumerates (MYT-075); DNS records are not listed.
+_INVENTORY_KINDS = frozenset({"network", "subnet", "firewall", "instance",
+                              "tpu", "volume", "bucket"})
 
 _GcpCredential = Union[GcpServiceAccountKeyCredential,
                        GcpWorkloadIdentityCredential]
@@ -191,6 +202,16 @@ class GoogleCloudProvisioner(CloudProvisioner):
         self._last_run_id: Optional[str] = None
         self._last_vpn_records: List[Dict[str, Any]] = []
         return
+
+    @classmethod
+    def inventory_kinds(cls) -> Optional[FrozenSet[str]]:
+        """
+            The resource kinds :meth:`inventory` enumerates (MYT-075).
+
+            :returns: The kind set.
+        """
+        rtnval: Optional[FrozenSet[str]] = _INVENTORY_KINDS
+        return rtnval
 
     @property
     def session_factory(self) -> GcpSessionFactory:
@@ -400,6 +421,19 @@ class GoogleCloudProvisioner(CloudProvisioner):
             if resolved_type is None:
                 resolved_type = instance.size
 
+            # MYT-080: an attachable-GPU machine type needs a real
+            # acceleratorType for the GPU model.
+            if len(gpu_accels) > 0 and resolved_type is not None and \
+                    not str(resolved_type).startswith(BUNDLED_GPU_FAMILIES) \
+                    and str(gpu_accels[0].model).upper() not in \
+                    ATTACHABLE_GPU_TYPES:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("GPU model {!r} has no GCP acceleratorType "
+                              "for machine type {!r}.").format(
+                                  gpu_accels[0].model, resolved_type),
+                })
+
             # Compact-placement group tracking + zone capability check.
             if instance.interconnect is not None:
                 topology = instance.interconnect.topology
@@ -421,6 +455,54 @@ class GoogleCloudProvisioner(CloudProvisioner):
                                           "compact placement for the A3 "
                                           "family.").format(zone),
                             })
+
+        # Features the venue cannot honour (D42 P4).
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name=self.VENUE_NAME))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name=self.VENUE_NAME))
+
+        # Firewall rules GCP can express (MYT-276 / MYT-415).
+        for sg in spec.security_groups:
+            errors.extend(firewall_rule_errors(security_group=sg))
+            for rule in sg.ingress_rules or []:
+                if rule.source_sg is not None and len(rule.source_sg) > 0 \
+                        and rule.source_sg not in security_group_names:
+                    errors.append({
+                        "resource": sg.name,
+                        "error": ("Ingress rule references unknown source "
+                                  "security group: {}.").format(
+                                      rule.source_sg),
+                    })
+
+        # Key pairs (MYT-416) and volume attachments (MYT-406).
+        keypair_names = {kp.name for kp in spec.keypairs}
+        instance_by_name = {inst.name: inst for inst in spec.instances}
+        for instance in spec.instances:
+            if instance.keypair is not None and len(instance.keypair) > 0 \
+                    and instance.keypair not in keypair_names:
+                errors.append({
+                    "resource": instance.name,
+                    "error": "Instance references unknown key pair: {}.".format(
+                        instance.keypair),
+                })
+        for vol in spec.volumes:
+            if vol.attached_to is None or len(vol.attached_to) == 0:
+                continue
+            target = instance_by_name.get(vol.attached_to, None)
+            if target is None:
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("Volume is attached to unknown instance: "
+                              "{}.").format(vol.attached_to),
+                })
+            elif is_tpu_instance(instance=target):
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("Persistent disks cannot be attached to TPU "
+                              "node {}.").format(vol.attached_to),
+                })
 
         # Label length checks on every declared resource.
         for entry in _all_tags_of(spec=spec):
@@ -635,8 +717,7 @@ class GoogleCloudProvisioner(CloudProvisioner):
 
             :returns: A list of DELETE PlannedAction entries.
         """
-        zone = self._region_config.zone
-        region = self._region_config.region
+        zones, regions = self._scan_scopes()
 
         # Instances and TPU nodes both originate from spec.instances; the
         # owned-resource kind is "instance" or "tpu" depending on the node.
@@ -651,15 +732,8 @@ class GoogleCloudProvisioner(CloudProvisioner):
             "bucket": {bucket.name for bucket in spec.buckets},
         }
 
-        owned: List[ProvisionedResource] = []
-        owned.extend(self._network_mgr.list_owned(run_id=run_id))
-        owned.extend(self._subnet_mgr.list_owned(run_id=run_id,
-                                                 region=region))
-        owned.extend(self._firewall_mgr.list_owned(run_id=run_id))
-        owned.extend(self._instance_mgr.list_owned(run_id=run_id, zone=zone))
-        owned.extend(self._tpu_mgr.list_owned(run_id=run_id, zone=zone))
-        owned.extend(self._disk_mgr.list_owned(run_id=run_id, zone=zone))
-        owned.extend(self._bucket_mgr.list_owned(run_id=run_id))
+        owned = self._list_owned_everywhere(run_id=run_id, zones=zones,
+                                            regions=regions)
 
         out: List[PlannedAction] = []
         for resource in owned:
@@ -685,8 +759,9 @@ class GoogleCloudProvisioner(CloudProvisioner):
         """
             Apply the spec idempotently.
 
-            Stages: network → subnet → firewall → instance → PD → TPU →
-            GCS → DNS.
+            Stages: network → subnet → firewall → PD → instance / TPU →
+            GCS → DNS.  Disks are created first, in their instance's zone,
+            so they attach inline at instance create (MYT-406).
 
             :param aspects: ProvisioningAspects.
 
@@ -790,8 +865,48 @@ class GoogleCloudProvisioner(CloudProvisioner):
             for member in members:
                 placement_for[member.name] = policy_name
 
+        # --- persistent disks (before the instances that attach them) ---
+        instance_by_name = {inst.name: inst for inst in spec.instances}
+        attach_links: Dict[str, List[Tuple[str, str]]] = {}
+        for vol in spec.volumes:
+            owner = instance_by_name.get(vol.attached_to or "", None)
+            if owner is not None:
+                zone = self._zone_for_instance(spec=spec, instance=owner)
+            else:
+                zone = self._region_config.zone
+            existed = self._disk_mgr.find(
+                run_id=run_id, name=vol.name, zone=zone
+            ) is not None
+            if owner is not None and not existed and \
+                    self._instance_mgr.find(run_id=run_id, name=owner.name,
+                                            zone=zone) is not None:
+                # The installed client has no instances.attachDisk; a disk
+                # is only attached when its instance is created.
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("Volume added to existing instance {!r}; GCP "
+                              "disks attach only when the instance is "
+                              "created. Recreate the instance.").format(
+                                  owner.name),
+                })
+                continue
+            resource = self._disk_mgr.ensure(
+                desired=vol, run_id=run_id, zone=zone,
+                default_tags=default_tags, aspects=aspects,
+            )
+            if owner is not None:
+                attach_links.setdefault(owner.name, []).append(
+                    (vol.name, resource.attributes.get("self_link", "")))
+            if existed:
+                skipped.append(vol.name)
+            else:
+                created.append(resource)
+
+        keypair_material = {kp.name: kp.public_key_material
+                            for kp in spec.keypairs}
+
         instance_state: Dict[str, ProvisionedResource] = {}
-        for inst in spec.instances:
+        for index, inst in enumerate(spec.instances):
             zone = self._zone_for_instance(spec=spec, instance=inst)
             region = _region_of_zone(zone=zone)
 
@@ -830,22 +945,32 @@ class GoogleCloudProvisioner(CloudProvisioner):
                 if parent_net is not None else ""
             )
 
-            authkey: Optional[str] = None
-            if (inst.vpn_join is not None
-                    and self._vpn_control_plane is not None):
-                authkey = getattr(self._vpn_control_plane,
-                                  "minted_authkey", None)
-
             existed = self._instance_mgr.find(
                 run_id=run_id, name=inst.name, zone=zone
             ) is not None
+
+            # MYT-076: one single-use key per new VPN-joined instance.
+            authkey: Optional[str] = None
+            if not existed:
+                authkey = mint_vpn_authkey(
+                    instance=inst, vpn_control_plane=self._vpn_control_plane,
+                    aspects=aspects)
+
+            network_tags = [security_group_tag(run_id=run_id, name=sg_name)
+                            for sg_name in (inst.security_groups or [])]
+            ssh_key: Optional[str] = None
+            if inst.keypair is not None and len(inst.keypair) > 0:
+                ssh_key = keypair_material.get(inst.keypair, None)
+
             resource, info = self._instance_mgr.ensure(
                 desired=inst, run_id=run_id, zone=zone,
                 subnet_self_link=subnet_link,
                 network_self_link=network_link,
                 default_tags=default_tags, authkey=authkey,
                 placement_policy_name=placement_for.get(inst.name, None),
-                region=region, aspects=aspects,
+                region=region, aspects=aspects, index=index,
+                ssh_public_key=ssh_key, network_tags=network_tags,
+                data_disk_links=attach_links.get(inst.name, []),
             )
             instance_state[inst.name] = resource
 
@@ -863,21 +988,6 @@ class GoogleCloudProvisioner(CloudProvisioner):
                         "vpn_device_id": info.get("vpn_device_id", None),
                     })
 
-        # --- persistent disks ---
-        for vol in spec.volumes:
-            zone = self._region_config.zone
-            existed = self._disk_mgr.find(
-                run_id=run_id, name=vol.name, zone=zone
-            ) is not None
-            resource = self._disk_mgr.ensure(
-                desired=vol, run_id=run_id, zone=zone,
-                default_tags=default_tags, aspects=aspects,
-            )
-            if existed:
-                skipped.append(vol.name)
-            else:
-                created.append(resource)
-
         # --- storage + dns ---
         for bucket in spec.buckets:
             existed = self._bucket_mgr.find(
@@ -892,11 +1002,13 @@ class GoogleCloudProvisioner(CloudProvisioner):
             else:
                 created.append(resource)
 
+        # DNS records are upserts that inventory() does not enumerate, so
+        # they are reported as updated, not created (MYT-075).
         for record in spec.dns_records:
             resource = self._dns_mgr.ensure(
                 desired=record, run_id=run_id, aspects=aspects,
             )
-            created.append(resource)
+            updated.append(resource)
 
         self._last_vpn_records = vpn_records
 
@@ -912,61 +1024,78 @@ class GoogleCloudProvisioner(CloudProvisioner):
         """
             Destroy every owned resource in reverse dependency order.
 
+            Every step runs even when an earlier one failed; the failures
+            are raised together at the end (D42 P3) so the run is never
+            marked destroyed while resources remain.  Every zone and region
+            the spec places resources in is swept (MYT-079), and each delete
+            operation is waited on before dependants go (MYT-157).
+
             :param aspects: ProvisioningAspects.
+
+            :raises: ProvisioningDestroyError when any step failed.
         """
         run_id = self._run_id(aspects=aspects)
-        zone = self._region_config.zone
-        region = self._region_config.region
+        zones, regions = self._scan_scopes()
+        sweep = DestroySweep(venue_name=self._venue.name)
 
         # 1. DNS records.
         if self._spec is not None:
             for record in self._spec.dns_records:
-                self._dns_mgr.destroy_record(desired=record, aspects=aspects)
+                sweep.run(step="dns record {}".format(record.name),
+                          func=lambda record=record:
+                          self._dns_mgr.destroy_record(desired=record,
+                                                       aspects=aspects))
 
-        # 2. Buckets.
-        self._bucket_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 2. Instances and TPU nodes (deletes waited on).
+        terminated: List[Dict[str, Any]] = []
+        for zone in zones:
+            terminated.extend(self._instance_mgr.destroy(
+                run_id=run_id, zone=zone, aspects=aspects, sweep=sweep))
+            self._tpu_mgr.destroy(run_id=run_id, zone=zone, aspects=aspects,
+                                  sweep=sweep)
 
-        # 3. Persistent disks.
-        self._disk_mgr.destroy(run_id=run_id, zone=zone, aspects=aspects)
-
-        # 4. TPU nodes.
-        self._tpu_mgr.destroy(run_id=run_id, zone=zone, aspects=aspects)
-
-        # 5. Instances.
-        terminated = self._instance_mgr.destroy(run_id=run_id, zone=zone,
-                                                aspects=aspects)
-
-        # 6. VPN control-plane device cleanup.
+        # 3. VPN control-plane device cleanup.
         if self._vpn_control_plane is not None:
-            for record in self._last_vpn_records:
+            device_ids: List[str] = []
+            for record in list(self._last_vpn_records) + list(terminated):
                 device_id = record.get("vpn_device_id", None)
                 if device_id is None or len(str(device_id)) == 0:
                     continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
-            for record in terminated:
-                device_id = record.get("vpn_device_id", None)
-                if device_id is None or len(str(device_id)) == 0:
-                    continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
+                if device_id not in device_ids:
+                    device_ids.append(device_id)
+            for device_id in device_ids:
+                sweep.run(step="vpn device {}".format(device_id),
+                          func=lambda device_id=device_id: delete_vpn_device(
+                              vpn_control_plane=self._vpn_control_plane,
+                              device_id=device_id, aspects=aspects))
 
-        # 7. Compact-placement ResourcePolicies.
-        self._placement_mgr.destroy(run_id=run_id, region=region,
-                                    aspects=aspects)
+        # 4. Persistent disks (free once their instance is gone).
+        for zone in zones:
+            self._disk_mgr.destroy(run_id=run_id, zone=zone, aspects=aspects,
+                                   sweep=sweep)
 
-        # 8. Firewall rules.
-        self._firewall_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 5. Buckets.
+        self._bucket_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
 
-        # 9. Subnetworks.
-        self._subnet_mgr.destroy(run_id=run_id, region=region,
-                                 aspects=aspects)
+        # 6. Compact-placement ResourcePolicies.
+        for region in regions:
+            self._placement_mgr.destroy(run_id=run_id, region=region,
+                                        aspects=aspects, sweep=sweep)
 
-        # 10. VPC networks.
-        self._network_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 7. Firewall rules.
+        self._firewall_mgr.destroy(run_id=run_id, aspects=aspects,
+                                   sweep=sweep)
 
+        # 8. Subnetworks.
+        for region in regions:
+            self._subnet_mgr.destroy(run_id=run_id, region=region,
+                                     aspects=aspects, sweep=sweep)
+
+        # 9. VPC networks.
+        self._network_mgr.destroy(run_id=run_id, aspects=aspects,
+                                  sweep=sweep)
+
+        sweep.raise_if_failed()
         return
 
     # ------------------------------------------------------------------
@@ -975,22 +1104,63 @@ class GoogleCloudProvisioner(CloudProvisioner):
 
     def inventory(self, *, aspects: Any) -> List[ProvisionedResource]:
         """
-            Enumerate owned resources for the run.
+            Enumerate owned resources for the run in every zone and region
+            the spec uses (MYT-079).
 
             :param aspects: ProvisioningAspects.
 
             :returns: A list of ProvisionedResource entries.
         """
         run_id = self._run_id(aspects=aspects)
-        zone = self._region_config.zone
-        region = self._region_config.region
+        zones, regions = self._scan_scopes()
+        rtnval = self._list_owned_everywhere(run_id=run_id, zones=zones,
+                                             regions=regions)
+        return rtnval
+
+    def _scan_scopes(self) -> Tuple[List[str], List[str]]:
+        """
+            The zones and regions owned resources may live in: the region
+            config defaults plus every subnet's zone (MYT-079).
+
+            :returns: ``(zones, regions)``, de-duplicated, defaults first.
+        """
+        zones: List[str] = [self._region_config.zone]
+        if self._spec is not None:
+            for subnet in self._spec.subnets:
+                zone = getattr(subnet, "zone", None)
+                if zone is not None and len(zone) > 0 and zone not in zones:
+                    zones.append(zone)
+        regions: List[str] = [self._region_config.region]
+        for zone in zones:
+            region = _region_of_zone(zone=zone)
+            if region not in regions:
+                regions.append(region)
+        rtnval = (zones, regions)
+        return rtnval
+
+    def _list_owned_everywhere(self, *, run_id: str, zones: List[str],
+                               regions: List[str]
+                               ) -> List[ProvisionedResource]:
+        """
+            ``list_owned`` of every manager over every zone and region.
+
+            :param run_id: Run identifier.
+            :param zones: Zones to scan.
+            :param regions: Regions to scan.
+
+            :returns: The owned resources.
+        """
         out: List[ProvisionedResource] = []
         out.extend(self._network_mgr.list_owned(run_id=run_id))
-        out.extend(self._subnet_mgr.list_owned(run_id=run_id, region=region))
+        for region in regions:
+            out.extend(self._subnet_mgr.list_owned(run_id=run_id,
+                                                   region=region))
         out.extend(self._firewall_mgr.list_owned(run_id=run_id))
-        out.extend(self._instance_mgr.list_owned(run_id=run_id, zone=zone))
-        out.extend(self._tpu_mgr.list_owned(run_id=run_id, zone=zone))
-        out.extend(self._disk_mgr.list_owned(run_id=run_id, zone=zone))
+        for zone in zones:
+            out.extend(self._instance_mgr.list_owned(run_id=run_id,
+                                                     zone=zone))
+            out.extend(self._tpu_mgr.list_owned(run_id=run_id, zone=zone))
+            out.extend(self._disk_mgr.list_owned(run_id=run_id, zone=zone))
         out.extend(self._bucket_mgr.list_owned(run_id=run_id))
         rtnval = out
         return rtnval
@@ -1076,16 +1246,16 @@ class GoogleCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (D42 P6: the engine
+            always seeds it; there is no venue-name fallback, MYT-589).
 
             :param aspects: ProvisioningAspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects carry no run id.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
+        rtnval = require_runid(aspects=aspects, venue_name=self.VENUE_NAME)
+        return rtnval
         rtnval = "gcp-{}".format(self._venue.name)
         return rtnval

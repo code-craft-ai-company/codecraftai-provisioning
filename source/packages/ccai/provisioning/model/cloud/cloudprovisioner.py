@@ -12,7 +12,7 @@ __credits__ = []
 
 
 from abc import ABC, abstractmethod
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
 
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
 from ccai.provisioning.model.cloud.cloudvenue import CloudVenue
@@ -261,6 +261,22 @@ class CloudProvisioner(ABC):
                                     updated=filtered_updated,
                                     skipped=list(full_result.skipped),
                                     errors=list(full_result.errors))
+        return rtnval
+
+    @classmethod
+    def inventory_kinds(cls) -> Optional[FrozenSet[str]]:
+        """
+            The resource kinds this venue's ``inventory()`` enumerates.
+
+            The engine's VERIFY stage only checks created resources of these
+            kinds against the inventory; a kind the inventory never lists (a
+            DNS upsert, an attach of an existing shared filesystem) cannot be
+            verified that way.  ``None`` (the default) means every kind is
+            listed.
+
+            :returns: A frozenset of kind strings, or None for "all kinds".
+        """
+        rtnval: Optional[FrozenSet[str]] = None
         return rtnval
 
     @classmethod

@@ -2,8 +2,8 @@
     .. module:: pvecloudinitrenderer
     :platform: Darwin, Linux, Unix, Windows
     :synopsis: PveCloudInitRenderer — renders a VM's cloud-init user-data
-               snippet and uploads it to a Proxmox snippet storage with
-               SHA256 content-addressed deduplication.
+               into a NoCloud seed ISO (D42: the ISO is uploaded as ``iso``
+               content; the snippet route is not supported by Proxmox).
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
@@ -15,7 +15,7 @@ __credits__ = []
 
 import hashlib
 
-from typing import Any, List, Optional
+from typing import List, Optional
 
 import yaml
 
@@ -23,106 +23,77 @@ from ccai.provisioning.cloudinit.bootstraprenderer import (
     render_instance_cloud_init
 )
 from ccai.provisioning.cloudinit.cloudinitmerge import merge_cloud_init_fragments
+from ccai.provisioning.cloudinit.nocloudisobuilder import build_nocloud_iso
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
 from ccai.provisioning.model.cloud.cloudkeypair import CloudKeyPair
 
 
-class PveCloudInitSnippet:
+class PveCloudInitSeed:
     """
-        A rendered, uploaded cloud-init snippet.
+        A rendered NoCloud seed for one VM.
 
-        Carries the ``cicustom`` config value the venue references on the
-        VM config (``user=<storage>:snippets/<filename>``) and the SHA256
-        digest used for content-addressed dedup.
+        Carries the ``#cloud-config`` user-data, the NoCloud meta-data and
+        the ``cidata`` ISO image built from them, plus the SHA256 digest of
+        the image.
     """
 
-    def __init__(self, *, cicustom_value: str, digest: str,
-                 filename: str, body: str) -> None:
+    def __init__(self, *, user_data: str, meta_data: str,
+                 iso_image: bytes) -> None:
         """
-            Construct a PveCloudInitSnippet.
+            Construct a PveCloudInitSeed.
 
-            :param cicustom_value: The ``cicustom`` config value.
-            :param digest: The SHA256 hex digest of the rendered body.
-            :param filename: The snippet filename on the storage.
-            :param body: The rendered ``#cloud-config`` body.
+            :param user_data: The rendered ``#cloud-config`` body.
+            :param meta_data: The NoCloud meta-data document.
+            :param iso_image: The ``cidata`` ISO image.
         """
-        self.cicustom_value: str = cicustom_value
-        self.digest: str = digest
-        self.filename: str = filename
-        self.body: str = body
+        self.user_data: str = user_data
+        self.meta_data: str = meta_data
+        self.iso_image: bytes = iso_image
+        self.digest: str = hashlib.sha256(iso_image).hexdigest()
         return
 
 
 class PveCloudInitRenderer:
     """
-        Renders the per-VM cloud-init user-data snippet and uploads it to a
-        Proxmox snippet storage.
+        Renders the per-VM cloud-init user-data and packs it into a NoCloud
+        seed ISO.
 
         When the instance carries a ``vpn_join`` spec the body is produced
-        by the M6 :func:`render_cloud_init`; SSH keypairs are merged into
-        ``ssh_authorized_keys`` either way.  Uploads are content-addressed
-        by SHA256 — re-uploading an identical snippet is skipped, so the
-        whole apply path stays idempotent (the spec's snippet-dedup
-        requirement).
+        by the shared bootstrap composer; SSH keypairs are merged into
+        ``ssh_authorized_keys`` either way.  Rendering does no remote I/O,
+        so the venue renders before it clones and a rendering failure
+        leaves nothing behind.
     """
 
-    def __init__(self, *, client: Any,
-                 snippet_storage: str = "local") -> None:
+    def render_seed(self, *, instance: CloudInstance,
+                    keypairs: List[CloudKeyPair], rendered_hostname: str,
+                    authkey: str) -> Optional[PveCloudInitSeed]:
         """
-            Construct a PveCloudInitRenderer.
+            Render the VM's NoCloud seed.
 
-            :param client: The Proxmox interop client.
-            :param snippet_storage: The Proxmox storage that holds
-                cloud-init snippets (``content`` must include ``snippets``).
-        """
-        self._client = client
-        self._snippet_storage: str = snippet_storage
-        return
-
-    def render_and_upload(self, *, node_name: str, instance: CloudInstance,
-                          keypairs: List[CloudKeyPair],
-                          rendered_hostname: str, authkey: str,
-                          aspects: Any) -> Optional[PveCloudInitSnippet]:
-        """
-            Render the VM cloud-init snippet and upload it (deduped).
-
-            :param node_name: The node the snippet storage lives on.
             :param instance: The neutral :class:`CloudInstance`.
             :param keypairs: The spec keypairs to inject as authorized
                 SSH keys.
-            :param rendered_hostname: The per-VM hostname.
+            :param rendered_hostname: The per-VM hostname (also the NoCloud
+                instance-id).
             :param authkey: The minted VPN auth key (or connector token).
-            :param aspects: Behaviour control for the interop client.
 
-            :returns: A :class:`PveCloudInitSnippet`, or ``None`` when the
-                instance needs no cloud-init snippet.
+            :returns: A :class:`PveCloudInitSeed`, or ``None`` when the
+                instance needs no cloud-init.
         """
         body = self.render_body(instance=instance, keypairs=keypairs,
                                 rendered_hostname=rendered_hostname,
                                 authkey=authkey)
         if body is None:
-            rtnval: Optional[PveCloudInitSnippet] = None
+            rtnval: Optional[PveCloudInitSeed] = None
             return rtnval
 
-        digest = hashlib.sha256(body.encode("utf-8")).hexdigest()
-        filename = "codecraftai-{}.yaml".format(digest[:16])
-
-        already = self._client.storage.has_snippet(
-            node_name=node_name, storage=self._snippet_storage,
-            filename=filename, aspects=aspects,
-        )
-        if already is not True:
-            self._client.storage.upload_snippet(
-                node_name=node_name, storage=self._snippet_storage,
-                filename=filename, content=body, aspects=aspects,
-            )
-
-        cicustom_value = "user={}:snippets/{}".format(
-            self._snippet_storage, filename
-        )
-        rtnval = PveCloudInitSnippet(cicustom_value=cicustom_value,
-                                     digest=digest, filename=filename,
-                                     body=body)
+        meta_data = yaml.safe_dump({"instance-id": rendered_hostname,
+                                    "local-hostname": rendered_hostname},
+                                   default_flow_style=False, sort_keys=True)
+        iso_image = build_nocloud_iso(user_data=body, meta_data=meta_data)
+        rtnval = PveCloudInitSeed(user_data=body, meta_data=meta_data,
+                                  iso_image=iso_image)
         return rtnval
 
     @staticmethod

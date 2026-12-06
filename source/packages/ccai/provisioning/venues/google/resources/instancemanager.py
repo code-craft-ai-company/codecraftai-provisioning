@@ -28,6 +28,10 @@ from ccai.provisioning.model.cloud.cloudinstancesizecatalog import (
 from ccai.provisioning.model.cloud.cloudimage import CloudImage
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
 from ccai.provisioning.model.cloud.preemptionpolicy import PreemptionPolicy
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -42,7 +46,7 @@ from ccai.provisioning.venues.google.gcpidempotency import (
     belongs_to_run
 )
 from ccai.provisioning.venues.google.gcptagging import (
-    base_resource_labels, from_labels, RESOURCE_NAME_LABEL_KEY
+    base_resource_labels, from_labels, owner_description, owner_resource_name
 )
 
 
@@ -53,6 +57,20 @@ _IMAGE_FAMILY_TABLE: Dict[str, Tuple[str, str]] = {
     "rhel": ("rhel-cloud", "rhel-{version}"),
     "windows-server": ("windows-cloud", "windows-{version}"),
 }
+
+# Machine families whose GPUs come with the machine type (MYT-080): an
+# explicit guestAccelerators entry is wrong for them.
+BUNDLED_GPU_FAMILIES = ("a2-", "a3-", "a4-", "g2-", "g4-")
+
+# Neutral GPU model -> GCP acceleratorType for attachable-GPU families.
+ATTACHABLE_GPU_TYPES: Dict[str, str] = {
+    "T4": "nvidia-tesla-t4", "V100": "nvidia-tesla-v100",
+    "P100": "nvidia-tesla-p100", "P4": "nvidia-tesla-p4",
+    "L4": "nvidia-l4", "A100": "nvidia-tesla-a100",
+}
+
+# The guest user the instance's key pair is installed for (MYT-416).
+SSH_USERNAME: str = "ccai"
 
 # GCP machine families that support compact placement for A3 training.
 _A3_FAMILY_MACHINE_TYPES = frozenset({
@@ -202,21 +220,27 @@ class InstanceManager:
         return rtnval
 
     def render_user_data(self, *, instance: CloudInstance,
-                         authkey: str) -> str:
+                         authkey: Optional[str],
+                         run_id: Optional[str] = None,
+                         index: int = 0) -> str:
         """
             Render the cloud-init body (yaml) for the instance.
 
             :param instance: The CloudInstance.
             :param authkey: Minted auth-key value.
+            :param run_id: Run id for the ``{run_id}`` hostname token.
+            :param index: Instance position for the ``{index}`` token.
 
             :returns: A yaml-formatted ``#cloud-config`` body, or "" when no
                       ``vpn_join`` is declared.
+
+            :raises: SchemaSemanticError for an unknown hostname token.
         """
         rendered_hostname: Optional[str] = None
         if instance.vpn_join is not None:
-            rendered_hostname = instance.vpn_join.hostname_template.replace(
-                "{instance_name}", instance.name
-            )
+            # MYT-768: shared renderer, unknown tokens fail.
+            rendered_hostname = render_instance_hostname(
+                instance=instance, index=index, run_id=run_id)
 
         # The shared composer folds VPN join, Python environments and the
         # raw user_data_script into one document.
@@ -261,7 +285,11 @@ class InstanceManager:
                authkey: Optional[str],
                placement_policy_name: Optional[str],
                region: str,
-               aspects: Any
+               aspects: Any,
+               index: int = 0,
+               ssh_public_key: Optional[str] = None,
+               network_tags: Optional[List[str]] = None,
+               data_disk_links: Optional[List[Tuple[str, str]]] = None
                ) -> Tuple[ProvisionedResource, Dict[str, Any]]:
         """
             Match-then-act create-or-reuse for a Compute Engine instance.
@@ -276,6 +304,12 @@ class InstanceManager:
             :param placement_policy_name: Optional compact-placement policy.
             :param region: GCP region (for resource-policy reference).
             :param aspects: Aspects.
+            :param index: Instance position (``{index}`` hostname token).
+            :param ssh_public_key: The key pair's public key, installed as
+                                   ``ssh-keys`` metadata (MYT-416).
+            :param network_tags: Security-group network tags (MYT-225).
+            :param data_disk_links: ``(volume name, disk self-link)`` pairs
+                                    attached at create (MYT-406).
 
             :returns: (ProvisionedResource, info-dict).
         """
@@ -307,49 +341,77 @@ class InstanceManager:
         )
 
         user_data_body = self.render_user_data(
-            instance=desired,
-            authkey=authkey if authkey is not None else "PLACEHOLDER",
+            instance=desired, authkey=authkey, run_id=run_id, index=index,
         )
         metadata_items: List[Dict[str, str]] = []
         if len(user_data_body) > 0:
             metadata_items.append({"key": "user-data",
                                    "value": user_data_body})
+        if ssh_public_key is not None and len(ssh_public_key) > 0:
+            metadata_items.append({
+                "key": "ssh-keys",
+                "value": "{}:{}".format(SSH_USERNAME, ssh_public_key.strip()),
+            })
+
+        # NEW-A3: request bodies use the Compute REST JSON field names.
+        disks: List[Dict[str, Any]] = [{
+            "boot": True,
+            "autoDelete": True,
+            "initializeParams": {"sourceImage": image_uri},
+        }]
+        for volume_name, disk_link in data_disk_links or []:
+            disks.append({"boot": False, "autoDelete": False,
+                          "source": disk_link, "deviceName": volume_name})
 
         body: Dict[str, Any] = {
             "name": gcp_name,
-            "machine_type": "zones/{}/machineTypes/{}".format(
+            "machineType": "zones/{}/machineTypes/{}".format(
                 zone, machine_type
             ),
             "labels": labels,
-            "disks": [{
-                "boot": True,
-                "auto_delete": True,
-                "initialize_params": {"source_image": image_uri},
-            }],
-            "network_interfaces": [{
+            "description": owner_description(
+                run_id=run_id, resource_name=desired.name,
+                resource_kind=self.KIND, defaults=default_tags),
+            "disks": disks,
+            "networkInterfaces": [{
                 "network": network_self_link,
                 "subnetwork": subnet_self_link,
             }],
             "metadata": {"items": list(metadata_items)},
         }
+        if network_tags:
+            body["tags"] = {"items": list(network_tags)}
 
         if bool(desired.public_ip) is True:
-            body["network_interfaces"][0]["access_configs"] = [
-                {"name": "External NAT", "type_": "ONE_TO_ONE_NAT"}
+            body["networkInterfaces"][0]["accessConfigs"] = [
+                {"name": "External NAT", "type": "ONE_TO_ONE_NAT"}
             ]
 
-        # GPU guest accelerators.
+        # GPU guest accelerators (MYT-080): bundled-GPU machine types carry
+        # their GPUs; only attachable-GPU families get an explicit entry,
+        # naming a real acceleratorType.
         accelerators = (
             desired.accelerators if desired.accelerators is not None else []
         )
         gpu_accels = [a for a in accelerators if a.kind == "GPU"]
-        if len(gpu_accels) > 0:
+        if len(gpu_accels) > 0 and \
+                not machine_type.startswith(BUNDLED_GPU_FAMILIES):
             first = gpu_accels[0]
-            body["guest_accelerators"] = [{
-                "accelerator_type": "zones/{}/acceleratorTypes/{}".format(
-                    zone, machine_type
+            accel_type = ATTACHABLE_GPU_TYPES.get(str(first.model).upper(),
+                                                   None)
+            if accel_type is None:
+                err_msg_lines = ["GPU model has no GCP acceleratorType for "
+                                 "an attachable-GPU machine type."]
+                err_msg_lines.append("INSTANCE: {}".format(desired.name))
+                err_msg_lines.append("MODEL: {}".format(first.model))
+                err_msg_lines.append("MACHINE_TYPE: {}".format(machine_type))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise GcpValidationError(err_msg)
+            body["guestAccelerators"] = [{
+                "acceleratorType": "zones/{}/acceleratorTypes/{}".format(
+                    zone, accel_type
                 ),
-                "accelerator_count": first.count,
+                "acceleratorCount": first.count,
             }]
 
         # Compact placement ResourcePolicy.
@@ -359,7 +421,7 @@ class InstanceManager:
                     project, region, placement_policy_name
                 )
             )
-            body["resource_policies"] = [policy_link]
+            body["resourcePolicies"] = [policy_link]
 
         # Preemption policy → spot / preemptible scheduling.
         policy = desired.preemption_policy
@@ -371,18 +433,21 @@ class InstanceManager:
         if policy_value in ("REACQUIRE", "BEST_EFFORT"):
             body["scheduling"] = {
                 "preemptible": True,
-                "provisioning_model": "SPOT",
-                "automatic_restart": False,
+                "provisioningModel": "SPOT",
+                "automaticRestart": False,
             }
         else:
             body["scheduling"] = {
                 "preemptible": False,
-                "provisioning_model": "STANDARD",
+                "provisioningModel": "STANDARD",
             }
+        # MYT-080: GPU instances cannot live-migrate.
+        if len(gpu_accels) > 0:
+            body["scheduling"]["onHostMaintenance"] = "TERMINATE"
 
         operation = client.insert(project=project, zone=zone,
                                   instance_resource=body)
-        wait_for_operation(operation=operation)
+        wait_for_operation(operation=operation, aspects=aspects)
         created = client.get(project=project, zone=zone, instance=gcp_name)
 
         attributes = self._instance_attributes(existing=created, zone=zone)
@@ -441,19 +506,27 @@ class InstanceManager:
         return rtnval
 
     def destroy(self, *, run_id: str, zone: str,
-                aspects: Any) -> List[Dict[str, Any]]:
+                aspects: Any,
+                sweep: Optional[DestroySweep] = None
+                ) -> List[Dict[str, Any]]:
         """
-            Delete every owned instance in the zone for the run.
+            Delete every owned instance in the zone for the run, waiting on
+            each delete operation (MYT-157) so disks and networking that
+            follow are no longer in use.
 
             :param run_id: Run identifier.
             :param zone: Zone to scan.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the operation waits).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of per-instance records.
         """
         client = self._client()
         project = self._session_factory.project
         records: List[Dict[str, Any]] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="gcp")
         for entry in self.list_raw(run_id=run_id, zone=zone):
             gcp_name = entry.name
             if len(gcp_name) == 0:
@@ -463,13 +536,14 @@ class InstanceManager:
                 "instance_name": gcp_name,
                 "vpn_device_id": labels.get("ccai_vpn-device-id", None),
             })
-            try:
-                client.delete(project=project, zone=zone,
-                              instance=gcp_name)
-            except Exception:
-                # Best-effort teardown; a failed delete must not stop the remaining
-                # resources of the run from being torn down.
-                pass
+            local_sweep.run(
+                step="{} {}".format(self.KIND, gcp_name),
+                func=lambda gcp_name=gcp_name: wait_for_operation(
+                    operation=client.delete(project=project, zone=zone,
+                                            instance=gcp_name),
+                    aspects=aspects))
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = records
         return rtnval
 
@@ -506,7 +580,9 @@ class InstanceManager:
         out: List[ProvisionedResource] = []
         for entry in self.list_raw(run_id=run_id, zone=zone):
             labels = labels_of(resource=entry)
-            name = labels.get(RESOURCE_NAME_LABEL_KEY, "")
+            name = owner_resource_name(
+                description=getattr(entry, "description", None),
+                labels=labels)
             if len(name) == 0:
                 continue
             attributes = self._instance_attributes(existing=entry, zone=zone)

@@ -33,7 +33,22 @@ from ccai.provisioning.model.cloud.provisioningresult import (
     ProvisioningResult
 )
 from ccai.provisioning.model.cloud.validationresult import ValidationResult
-from ccai.provisioning.venues.vpncleanup import delete_vpn_device
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
+from ccai.provisioning.venues.vpncleanup import (
+    delete_vpn_device, deregister_devices_by_hostname
+)
+from ccai.provisioning.venues.digitalocean.dotagtranslator import (
+    user_tag_error
+)
+
 
 from ccai.provisioning.venues.digitalocean.doclient import (
     DigitalOceanClient
@@ -56,6 +71,7 @@ from ccai.provisioning.venues.digitalocean.resources.dropletmanager import (
     DropletManager
 )
 from ccai.provisioning.venues.digitalocean.resources.firewallmanager import (
+    firewall_rule_errors,
     FirewallManager
 )
 from ccai.provisioning.venues.digitalocean.resources.networkmanager import (
@@ -261,15 +277,36 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
                           "{}.").format(self._region_config.region),
             })
 
-        # Tag encoding round-trip check on every declared resource.
-        for entry in self._all_tags_of(spec=spec):
-            for key, value in entry.items():
-                tag_string = "{}={}".format(key, value)
-                if len(tag_string) > 255:
+        # Tags sent to DigitalOcean (droplets and volumes, plus the venue
+        # default tags) must fit DigitalOcean's tag charset; they are never
+        # rewritten (MYT-161, D42).
+        for resource_name, key, value in self._wire_tags_of(spec=spec):
+            problem = user_tag_error(key=key, value=value)
+            if problem is not None:
+                errors.append({"resource": resource_name,
+                               "error": "Tag not allowed: {}.".format(
+                                   problem)})
+
+        # Firewall rules DigitalOcean cannot express (MYT-591).
+        for group in spec.security_groups:
+            for problem in firewall_rule_errors(group=group):
+                errors.append({"resource": group.name, "error": problem})
+
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name="digitalocean"))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name="digitalocean"))
+
+        # A vpn_join needs a control plane to mint its auth key (MYT-081).
+        if self._vpn_control_plane is None:
+            for instance in spec.instances:
+                if instance.vpn_join is not None:
                     errors.append({
-                        "resource": "<tags>",
-                        "error": ("Encoded tag exceeds 255 chars: "
-                                  "key={}.").format(key),
+                        "resource": instance.name,
+                        "error": ("vpn_join declared but no VPN control "
+                                  "plane is configured to mint its auth "
+                                  "key."),
                     })
 
         # Load balancers are accepted for v1.5 stubbing with a warning.
@@ -294,23 +331,24 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
         rtnval = ValidationResult(ok=True, warnings=warnings)
         return rtnval
 
-    @staticmethod
-    def _all_tags_of(*, spec: DoSpec) -> List[Dict[str, str]]:
+    def _wire_tags_of(self, *, spec: DoSpec) -> List[Any]:
         """
-            Flatten every tag dict declared anywhere in a DoSpec.
+            List the (resource, key, value) tags sent to DigitalOcean as
+            tags: droplet and volume tags and the venue default tags.
 
             :param spec: The DoSpec.
 
-            :returns: A list of single-entry tag dicts.
+            :returns: A list of (resource name, key, value) tuples.
         """
-        out: List[Dict[str, str]] = []
-        for collection in (spec.networks, spec.security_groups,
-                           spec.instances, spec.volumes, spec.buckets):
+        out: List[Any] = []
+        defaults = self._region_config.default_tags or {}
+        for key, value in dict(defaults).items():
+            out.append(("<default-tags>", key, value))
+        for collection in (spec.instances, spec.volumes):
             for entry in collection:
-                tags = getattr(entry, "tags", None)
-                if tags is not None:
-                    for tag in tags:
-                        out.append(tag)
+                tags = getattr(entry, "tags", None) or {}
+                for key, value in dict(tags).items():
+                    out.append((entry.name, key, value))
         rtnval = out
         return rtnval
 
@@ -432,7 +470,7 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
         for bucket in spec.buckets:
             exists = self._spaces_mgr.find(
                 run_id=run_id, name=bucket.name,
-                region=self._region_config.spaces_region,
+                region=self._bucket_region(bucket=bucket),
             )
             if exists is not True:
                 actions.append(self._planned_action_for(
@@ -447,11 +485,8 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
 
         # DNS records.
         for record in spec.dns_records:
-            existing_dns = self._dns_mgr._existing_record(
-                zone=record.zone, name=record.name,
-                record_type=record.record_type,
-            )
-            if existing_dns is None:
+            missing = self._dns_mgr.missing_values(desired=record)
+            if len(missing) > 0:
                 actions.append(self._planned_action_for(
                     intent=PlannedActionIntent.CREATE,
                     resource_kind="dns", resource_name=record.name,
@@ -481,8 +516,9 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
         """
             Apply the spec idempotently.
 
-            Stages: VPC -> firewall -> SSH key -> Droplet -> volume ->
-            Spaces -> DNS.
+            Stages: VPC -> SSH key -> Droplet -> firewall (attached to the
+            droplets of the instances naming the group) -> volume -> Spaces
+            -> DNS.
 
             :param aspects: Aspects.
 
@@ -519,19 +555,7 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
             else:
                 created.append(resource)
 
-        # --- firewalls ---
-        for group in spec.security_groups:
-            existed = self._firewall_mgr.find(
-                run_id=run_id, name=group.name
-            ) is not None
-            resource = self._firewall_mgr.ensure(
-                desired=group, run_id=run_id, default_tags=default_tags,
-                aspects=aspects,
-            )
-            if existed:
-                skipped.append(group.name)
-            else:
-                created.append(resource)
+
 
         # --- SSH keys ---
         kp_state: Dict[str, ProvisionedResource] = {}
@@ -549,8 +573,13 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
                 created.append(resource)
 
         # --- Droplets ---
+        # MYT-081: keys come from IVPNControlPlane.mint_authkey; no
+        # pre-minted attribute.
+        authkey_for = mint_vpn_authkeys(
+            instances=spec.instances,
+            vpn_control_plane=self._vpn_control_plane, aspects=aspects)
         instance_state: Dict[str, ProvisionedResource] = {}
-        for inst in spec.instances:
+        for index, inst in enumerate(spec.instances):
             vpc_uuid = ""
             subnet_name = inst.subnet
             for net in spec.networks:
@@ -569,10 +598,7 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
                 if kp_res is not None:
                     ssh_key_ids.append(kp_res.attributes.get("ssh_key_id"))
 
-            authkey: Optional[str] = None
-            if inst.vpn_join is not None and self._vpn_control_plane is not None:
-                authkey = getattr(self._vpn_control_plane,
-                                  "minted_authkey", None)
+            authkey: Optional[str] = authkey_for.get(inst.name, None)
 
             existed = self._droplet_mgr.find(
                 run_id=run_id, name=inst.name
@@ -581,7 +607,7 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
                 desired=inst, run_id=run_id, region=region,
                 vpc_uuid=vpc_uuid, ssh_key_ids=ssh_key_ids,
                 default_tags=default_tags, authkey=authkey,
-                aspects=aspects,
+                aspects=aspects, index=index,
             )
             instance_state[inst.name] = resource
             if existed:
@@ -594,8 +620,34 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
                         "droplet_id": resource.attributes.get("droplet_id",
                                                               ""),
                         "vpn_provider": inst.vpn_join.provider,
+                        "vpn_hostname": render_instance_hostname(
+                            instance=inst, index=index, run_id=run_id),
                         "vpn_device_id": info.get("vpn_device_id", None),
                     })
+
+        # --- firewalls ---
+        # A firewall applies to the droplets of the instances that name its
+        # group (droplet_ids); ownership tags are no longer sent as its
+        # droplet-target tags (MYT-161).
+        for group in spec.security_groups:
+            droplet_ids: List[Any] = []
+            for inst in spec.instances:
+                if group.name not in (inst.security_groups or []):
+                    continue
+                target = instance_state.get(inst.name, None)
+                if target is not None:
+                    droplet_ids.append(target.attributes.get("droplet_id"))
+            existed = self._firewall_mgr.find(
+                run_id=run_id, name=group.name
+            ) is not None
+            resource = self._firewall_mgr.ensure(
+                desired=group, run_id=run_id, default_tags=default_tags,
+                droplet_ids=droplet_ids, aspects=aspects,
+            )
+            if existed:
+                skipped.append(group.name)
+            else:
+                created.append(resource)
 
         # --- volumes ---
         for vol in spec.volumes:
@@ -620,13 +672,14 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
 
         # --- Spaces ---
         for bucket in spec.buckets:
+            # MYT-410: the bucket's own region everywhere.
             existed = self._spaces_mgr.find(
                 run_id=run_id, name=bucket.name,
-                region=self._region_config.spaces_region,
+                region=self._bucket_region(bucket=bucket),
             )
             resource = self._spaces_mgr.ensure(
                 desired=bucket, run_id=run_id,
-                region=self._region_config.spaces_region,
+                region=self._bucket_region(bucket=bucket),
                 default_tags=default_tags, aspects=aspects,
             )
             if existed is True:
@@ -636,10 +689,8 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
 
         # --- DNS ---
         for record in spec.dns_records:
-            existed_dns = self._dns_mgr._existing_record(
-                zone=record.zone, name=record.name,
-                record_type=record.record_type,
-            ) is not None
+            existed_dns = len(self._dns_mgr.missing_values(
+                desired=record)) == 0
             resource = self._dns_mgr.ensure(
                 desired=record, run_id=run_id, aspects=aspects,
             )
@@ -666,56 +717,119 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
         """
         run_id = self._run_id(aspects=aspects)
         spec = self._spec
+        # D42 P3: every step runs; failures are collected and raised as one
+        # ProvisioningDestroyError after the sweep.
+        sweep = DestroySweep(venue_name="digitalocean")
 
-        # 1. DNS records.
+        # 1. DNS records (only the run's values, MYT-411).
         if spec is not None:
             for record in spec.dns_records:
                 self._dns_mgr.destroy_record(desired=record,
-                                             aspects=aspects)
+                                             aspects=aspects, sweep=sweep)
 
-        # 2. Spaces buckets.
+        # 2. Spaces buckets, each in its own region (MYT-410).
         if spec is not None:
             bucket_names = [b.name for b in spec.buckets]
             self._spaces_mgr.destroy(
                 run_id=run_id, names=bucket_names,
                 region=self._region_config.spaces_region, aspects=aspects,
+                regions=self._bucket_regions(), sweep=sweep,
             )
 
-        # 3. Volumes.
-        self._volume_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 3. Droplets (destroying a droplet releases its volumes).
+        destroyed = self._droplet_mgr.destroy(run_id=run_id, aspects=aspects,
+                                              sweep=sweep)
 
-        # 4. Droplets — capture records for VPN cleanup.
-        destroyed = self._droplet_mgr.destroy(run_id=run_id, aspects=aspects)
+        # 4. VPN control-plane devices: by the join hostname recomputed from
+        # the spec (MYT-595), plus any device id recorded in this process.
+        self._deregister_vpn(run_id=run_id, destroyed=destroyed,
+                             sweep=sweep, aspects=aspects)
 
-        # 5. VPN control-plane device cleanup.
-        if self._vpn_control_plane is not None:
-            for record in self._last_vpn_records:
-                device_id = record.get("vpn_device_id", None)
-                if device_id is None or len(str(device_id)) == 0:
-                    continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
-            for record in destroyed:
-                device_id = record.get("vpn_device_id", None)
-                if device_id is None or len(str(device_id)) == 0:
-                    continue
-                delete_vpn_device(
-                    vpn_control_plane=self._vpn_control_plane,
-                    device_id=device_id, aspects=aspects)
+        # 5. Volumes.
+        self._volume_mgr.destroy(run_id=run_id, aspects=aspects, sweep=sweep)
 
-        # 6. SSH keys.
+        # 6. SSH keys (the run's own keys only, MYT-412).
         if spec is not None:
             key_names = [k.name for k in spec.keypairs]
             self._sshkey_mgr.destroy(run_id=run_id, names=key_names,
-                                     aspects=aspects)
+                                     aspects=aspects, sweep=sweep)
 
         # 7. Firewalls.
-        self._firewall_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._firewall_mgr.destroy(run_id=run_id, aspects=aspects,
+                                   sweep=sweep)
 
         # 8. VPCs.
-        self._network_mgr.destroy(run_id=run_id, aspects=aspects)
+        self._network_mgr.destroy(run_id=run_id, aspects=aspects,
+                                  sweep=sweep)
+
+        sweep.raise_if_failed()
         return
+
+    def _deregister_vpn(self, *, run_id: str,
+                        destroyed: List[Dict[str, Any]],
+                        sweep: DestroySweep, aspects: Any) -> None:
+        """
+            De-register the run's VPN devices by rendered join hostname, and
+            any device id recorded in this process.
+
+            :param run_id: The provisioning run identifier.
+            :param destroyed: Droplet records returned by the droplet sweep.
+            :param sweep: The DestroySweep collecting failures.
+            :param aspects: Aspects.
+
+            :returns: ``None``.
+        """
+        if self._vpn_control_plane is None:
+            return
+        hostnames: List[str] = []
+        if self._spec is not None:
+            for index, inst in enumerate(self._spec.instances):
+                if inst.vpn_join is not None:
+                    hostnames.append(render_instance_hostname(
+                        instance=inst, index=index, run_id=run_id))
+        deleted = sweep.run(
+            step="vpn devices",
+            func=lambda: deregister_devices_by_hostname(
+                vpn_control_plane=self._vpn_control_plane,
+                hostnames=hostnames, aspects=aspects))
+        done = set(str(dev) for dev in (deleted or []))
+        for record in list(self._last_vpn_records) + list(destroyed):
+            device_id = record.get("vpn_device_id", None)
+            if device_id is None or len(str(device_id)) == 0:
+                continue
+            if str(device_id) in done:
+                continue
+            done.add(str(device_id))
+            # Best-effort per device (logged); never stops the sweep.
+            delete_vpn_device(vpn_control_plane=self._vpn_control_plane,
+                              device_id=device_id, aspects=aspects)
+        return
+
+    def _bucket_region(self, *, bucket: Any) -> str:
+        """
+            Return the Spaces region of a bucket: its own region, else the
+            venue's Spaces region (MYT-410, D42).
+
+            :param bucket: The neutral CloudObjectBucket.
+
+            :returns: The region slug.
+        """
+        region = getattr(bucket, "region", None)
+        rtnval = region if region is not None and len(region) > 0 \
+            else self._region_config.spaces_region
+        return rtnval
+
+    def _bucket_regions(self) -> Dict[str, str]:
+        """
+            Map every spec bucket name to its Spaces region.
+
+            :returns: A name -> region dict (empty without a spec).
+        """
+        rtnval: Dict[str, str] = {}
+        if self._spec is not None:
+            for bucket in self._spec.buckets:
+                rtnval[bucket.name] = self._bucket_region(bucket=bucket)
+        return rtnval
 
     # ------------------------------------------------------------------
     # Lifecycle: inventory
@@ -744,6 +858,7 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
             out.extend(self._spaces_mgr.list_owned(
                 run_id=run_id, names=bucket_names,
                 region=self._region_config.spaces_region,
+                regions=self._bucket_regions(),
             ))
             out.extend(self._dns_mgr.list_owned(
                 dns_records=self._spec.dns_records
@@ -820,16 +935,12 @@ class DigitalOceanCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (D42 P6: required;
+            SchemaSemanticError when unset).
 
             :param aspects: Aspects.
 
             :returns: A non-empty run id string.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "do-{}".format(self._venue.name)
+        rtnval = require_runid(aspects=aspects, venue_name=self._venue.name)
         return rtnval

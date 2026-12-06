@@ -37,6 +37,16 @@ class _RecordingControlPlane:
         self.deleted: list = []
         return
 
+    def mint_authkey(self, *, reusable: bool, ephemeral: bool, tags: list,
+                     ttl_seconds: int, aspects=None) -> str:
+        """
+            Mint the fixed test auth key.
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
+
     def delete_device(self, *, device_id: str, aspects=None) -> None:
         """
             Record a device de-registration.

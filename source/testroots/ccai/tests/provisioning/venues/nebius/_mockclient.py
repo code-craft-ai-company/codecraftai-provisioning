@@ -27,7 +27,28 @@ from ccai.restclient.nebius.model.nebiusplacementgroup import (
 from ccai.restclient.nebius.model.nebiusvm import NebiusVm
 from ccai.restclient.nebius.model.nebiusfilesystem import NebiusFilesystem
 from ccai.restclient.nebius.model.nebiusmounttarget import NebiusMountTarget
+from ccai.restclient.nebius.model.nebiusoperationresult import (
+    NebiusOperationResult
+)
 from ccai.restclient.nebius.model.nebiustaskhandle import NebiusTaskHandle
+
+
+def _done_handle(*, operation_id: str, client: Any) -> NebiusTaskHandle:
+    """
+        Build a task handle whose operation already finished (DONE), so
+        ``wait()`` returns a SUCCEEDED TaskResult without polling.
+
+        :param operation_id: The operation / resource id.
+        :param client: The owning mock group.
+
+        :returns: The completed handle.
+    """
+    rtnval = NebiusTaskHandle(
+        operation_id=operation_id, client=client,
+        result=NebiusOperationResult(id=operation_id, done=True,
+                                     status="DONE",
+                                     resource_id=operation_id))
+    return rtnval
 
 
 class _State:
@@ -213,9 +234,29 @@ class _SecurityGroupsGroup:
         record = NebiusSecurityGroup(
             id=self._state.next_id(prefix="sg"), name=spec.name,
             vpc_id=spec.vpc_id, labels=spec.labels,
+            ingress_rules=spec.ingress_rules, egress_rules=spec.egress_rules,
         )
         self._state.security_groups.append(record)
         return record
+
+    def set_rules(self, *, sg_id: str, ingress: Any = None, egress: Any = None,
+                  aspects: Any = None) -> NebiusSecurityGroup:
+        """
+            Replace a security group's rule sets.
+
+            :param sg_id: The security-group identifier.
+            :param ingress: Replacement ingress rule dicts.
+            :param egress: Replacement egress rule dicts.
+            :param aspects: Aspects (unused).
+
+            :returns: The updated record.
+        """
+        for existing in self._state.security_groups:
+            if existing.id == sg_id:
+                existing.ingress_rules = list(ingress or [])
+                existing.egress_rules = list(egress or [])
+                return existing
+        raise KeyError(sg_id)
 
     def delete(self, *, sg_id: str, aspects: Any = None) -> None:
         """
@@ -321,15 +362,14 @@ class _DisksGroup:
         """
         for existing in self._state.disks:
             if existing.parent_id == spec.parent_id and existing.name == spec.name:
-                handle = NebiusTaskHandle(operation_id=existing.id,
-                                          client=self)
+                handle = _done_handle(operation_id=existing.id, client=self)
                 return (existing, handle)
         record = NebiusDisk(id=self._state.next_id(prefix="disk"),
                             name=spec.name, parent_id=spec.parent_id,
                             size_bytes=spec.size_bytes, type=spec.type,
                             status="READY", labels=spec.labels)
         self._state.disks.append(record)
-        handle = NebiusTaskHandle(operation_id=record.id, client=self)
+        handle = _done_handle(operation_id=record.id, client=self)
         return (record, handle)
 
     def attach(self, *, disk_id: str, instance_id: str, aspects: Any = None
@@ -346,7 +386,7 @@ class _DisksGroup:
         for disk in self._state.disks:
             if disk.id == disk_id:
                 disk.attached_to = instance_id
-        rtnval = NebiusTaskHandle(operation_id=disk_id, client=self)
+        rtnval = _done_handle(operation_id=disk_id, client=self)
         return rtnval
 
     def delete(self, *, disk_id: str, aspects: Any = None) -> None:
@@ -459,8 +499,7 @@ class _VmsGroup:
         """
         for existing in self._state.vms:
             if existing.parent_id == spec.parent_id and existing.name == spec.name:
-                handle = NebiusTaskHandle(operation_id=existing.id,
-                                          client=self)
+                handle = _done_handle(operation_id=existing.id, client=self)
                 return (existing, handle)
         record = NebiusVm(
             id=self._state.next_id(prefix="vm"), name=spec.name,
@@ -470,7 +509,7 @@ class _VmsGroup:
             metadata=spec.metadata, labels=spec.labels,
         )
         self._state.vms.append(record)
-        handle = NebiusTaskHandle(operation_id=record.id, client=self)
+        handle = _done_handle(operation_id=record.id, client=self)
         return (record, handle)
 
     def terminate(self, *, vm_id: str, aspects: Any = None
@@ -488,7 +527,7 @@ class _VmsGroup:
         if present is False:
             rtnval: Optional[NebiusTaskHandle] = None
             return rtnval
-        rtnval = NebiusTaskHandle(operation_id=vm_id, client=self)
+        rtnval = _done_handle(operation_id=vm_id, client=self)
         return rtnval
 
 

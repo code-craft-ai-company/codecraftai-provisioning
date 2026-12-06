@@ -11,6 +11,11 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+from ccai.provisioning.provisioningdestroyerror import (
+    ProvisioningDestroyError
+)
+
+
 class OciValidationError(ValueError):
     """
         Raised when the Oracle Cloud provisioner refuses a spec at
@@ -36,4 +41,13 @@ class ConfirmationRequiredError(RuntimeError):
     """
         Raised when a destroy / DELETE-bearing apply is invoked without
         ``aspects.confirm=True``.
+    """
+
+
+class OciDestroyIncompleteError(ProvisioningDestroyError):
+    """
+        Raised by destroy after it has attempted every delete when one or
+        more of them failed; the message lists each resource left behind.
+        A :class:`ProvisioningDestroyError` (D42 P3), so callers catch one
+        type across venues.
     """

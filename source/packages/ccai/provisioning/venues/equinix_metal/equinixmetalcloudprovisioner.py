@@ -52,6 +52,19 @@ from ccai.provisioning.venues.equinix_metal.metalresolver import (
     MetalResolver
 )
 from ccai.provisioning.venues.equinix_metal.metalspec import MetalSpec
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
+from ccai.provisioning.venues.vpncleanup import (
+    delete_vpn_device, deregister_devices_by_hostname
+)
+
 
 
 # Interconnect kinds Equinix Metal cannot realise between Devices in a
@@ -197,6 +210,28 @@ class EquinixMetalCloudProvisioner(CloudProvisioner):
                           "CloudLoadBalancer is unsupported."),
             })
 
+        # MYT-413 (D42 P4): the venue cannot put a device on a VLAN (no port
+        # assignment) nor give it reserved addresses (create_device sends no
+        # ip_addresses), so a declared network or subnet would be created
+        # and never used.  Refuse them; devices use Metal's default
+        # networking (an instance's 'subnet' name is not used here).
+        for network in spec.networks:
+            errors.append({
+                "resource": network.name,
+                "error": ("Equinix Metal venue cannot attach devices to a "
+                          "VLAN (no port/VLAN assignment); CloudNetwork is "
+                          "unsupported. Remove it: devices use Metal's "
+                          "default networking."),
+            })
+        for subnet in spec.subnets:
+            errors.append({
+                "resource": subnet.name,
+                "error": ("Equinix Metal venue cannot assign an IP "
+                          "reservation to a device; CloudSubnet is "
+                          "unsupported. Remove it: devices get Metal's "
+                          "default addresses."),
+            })
+
         # Cloud security groups have no bare-metal equivalent.
         for sg in spec.security_groups:
             warnings.append({
@@ -290,6 +325,23 @@ class EquinixMetalCloudProvisioner(CloudProvisioner):
                     "resource": instance.name,
                     "error": "Plan does not resolve: {}".format(xcpt),
                 })
+
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name="equinix_metal"))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name="equinix_metal"))
+
+        # A vpn_join needs a control plane to mint its auth key (MYT-081).
+        if self._vpn_control_plane is None:
+            for instance in spec.instances:
+                if instance.vpn_join is not None:
+                    errors.append({
+                        "resource": instance.name,
+                        "error": ("vpn_join declared but no VPN control "
+                                  "plane is configured to mint its auth "
+                                  "key."),
+                    })
 
         if len(errors) > 0:
             err_msg_lines = [
@@ -396,7 +448,12 @@ class EquinixMetalCloudProvisioner(CloudProvisioner):
                 created.append(resource)
 
         # --- Devices ---
-        for instance in spec.instances:
+        # MYT-081: keys come from IVPNControlPlane.mint_authkey; no
+        # placeholder fallback.
+        authkey_for = mint_vpn_authkeys(
+            instances=spec.instances,
+            vpn_control_plane=self._vpn_control_plane, aspects=aspects)
+        for index, instance in enumerate(spec.instances):
             existed = self._stages.find_device(
                 run_id=run_id, name=instance.name
             ) is not None
@@ -407,14 +464,11 @@ class EquinixMetalCloudProvisioner(CloudProvisioner):
                 if resolved is not None and len(resolved) > 0:
                     key_ids.append(resolved)
 
-            authkey: Optional[str] = None
-            if instance.vpn_join is not None and self._vpn_control_plane is not None:
-                authkey = getattr(self._vpn_control_plane,
-                                  "minted_authkey", None)
+            authkey: Optional[str] = authkey_for.get(instance.name, None)
 
             resource = self._stages.ensure_device(
                 desired=instance, run_id=run_id, ssh_key_ids=key_ids,
-                authkey=authkey, aspects=aspects,
+                authkey=authkey, aspects=aspects, index=index,
             )
 
             if existed:
@@ -437,6 +491,8 @@ class EquinixMetalCloudProvisioner(CloudProvisioner):
                             "device_id", ""
                         ),
                         "vpn_provider": instance.vpn_join.provider,
+                        "vpn_hostname": render_instance_hostname(
+                            instance=instance, index=index, run_id=run_id),
                         "vpn_device_id": resource.attributes.get(
                             "vpn_device_id", None
                         ),
@@ -460,33 +516,42 @@ class EquinixMetalCloudProvisioner(CloudProvisioner):
         """
         run_id = self._run_id(aspects=aspects)
 
+        # D42 P3: sweep everything, collect failures, raise at the end.
+        sweep = DestroySweep(venue_name="equinix_metal")
         vpn_records = self._destroy_stages.destroy(
-            run_id=run_id, aspects=aspects
+            run_id=run_id, aspects=aspects, sweep=sweep
         )
 
         if self._vpn_control_plane is not None:
-            seen_ids: List[str] = []
-            for record in vpn_records:
+            # MYT-595: devices are found by their join hostname, recomputed
+            # from the spec, so a destroy from a fresh process cleans up.
+            hostnames: List[str] = []
+            if self._spec is not None:
+                for index, instance in enumerate(self._spec.instances):
+                    if instance.vpn_join is not None:
+                        hostnames.append(render_instance_hostname(
+                            instance=instance, index=index, run_id=run_id))
+            deleted = sweep.run(
+                step="vpn devices",
+                func=lambda: deregister_devices_by_hostname(
+                    vpn_control_plane=self._vpn_control_plane,
+                    hostnames=hostnames, aspects=aspects))
+            seen_ids: List[str] = [str(dev) for dev in (deleted or [])]
+            recorded_ids: List[str] = []
+            for record in list(vpn_records) + list(self._last_vpn_records):
                 device_id = record.get("vpn_device_id", None)
                 if device_id is None or len(str(device_id)) == 0:
                     continue
-                seen_ids.append(str(device_id))
-            for record in self._last_vpn_records:
-                device_id = record.get("vpn_device_id", None)
-                if device_id is None or len(str(device_id)) == 0:
+                if str(device_id) in seen_ids \
+                        or str(device_id) in recorded_ids:
                     continue
-                if str(device_id) not in seen_ids:
-                    seen_ids.append(str(device_id))
-            for device_id in seen_ids:
-                try:
-                    self._vpn_control_plane.delete_device(
-                        device_id=device_id, aspects=aspects
-                    )
-                except Exception:
-                    # Best-effort teardown of the VPN control-plane device; a failed delete must
-                    # not stop the remaining devices from being removed.
-                    pass
+                recorded_ids.append(str(device_id))
+            for device_id in recorded_ids:
+                # Best-effort per device (logged), never stops the sweep.
+                delete_vpn_device(vpn_control_plane=self._vpn_control_plane,
+                                  device_id=device_id, aspects=aspects)
 
+        sweep.raise_if_failed()
         return
 
     # ------------------------------------------------------------------
@@ -539,16 +604,13 @@ class EquinixMetalCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (D42 P6: required).
 
             :param aspects: Aspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects.runid is unset.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "metal-{}".format(self._venue.name)
+        rtnval = require_runid(aspects=aspects, venue_name=self._venue.name)
         return rtnval

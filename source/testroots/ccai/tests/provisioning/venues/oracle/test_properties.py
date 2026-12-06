@@ -28,6 +28,9 @@ from ccai.provisioning.venues.oracle.oraclecloudprovisioner import (
     OracleCloudProvisioner
 )
 
+from ccai.tests.provisioning.venues._vpncontrolplanedouble import (
+    RecordingVPNControlPlane
+)
 from ccai.tests.provisioning.venues.oracle._ocifakes import install_fakes
 from ccai.tests.provisioning.venues.oracle._specfactory import basic_spec
 
@@ -60,9 +63,10 @@ def _make_provisioner(*, spec):
         account="test-tenancy",
         region="us-ashburn-1", credential="oci-test",
     )
+    # A vpn_join needs a control plane to mint its key (MYT-076).
     provisioner = OracleCloudProvisioner(
         venue=venue, credential=credential, region_config=region_config,
-        spec=spec,
+        spec=spec, vpn_control_plane=RecordingVPNControlPlane(),
     )
     fakes = install_fakes(provisioner=provisioner)
     rtnval = (provisioner, fakes)

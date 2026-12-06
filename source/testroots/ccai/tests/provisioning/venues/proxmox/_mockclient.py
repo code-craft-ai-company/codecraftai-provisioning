@@ -12,7 +12,10 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List
+import json
+
+from typing import Any, Dict, List, Optional
+from urllib.parse import unquote
 
 from ccai.restclient.proxmox.model.proxmoxnetworkinterface import (
     ProxmoxNetworkInterface
@@ -433,6 +436,35 @@ class _MockStorageGroup:
         return
 
 
+class _MockResponse:
+    """
+        Minimal ``requests.Response`` stand-in for raw ``request`` calls.
+    """
+
+    def __init__(self, *, status_code: int, data: Any, url: str) -> None:
+        """
+            Construct a _MockResponse.
+
+            :param status_code: The HTTP status.
+            :param data: The ``data`` member of the JSON envelope.
+            :param url: The request leaf.
+        """
+        self.status_code = status_code
+        self.url = url
+        self.text = json.dumps({"data": data})
+        self._data = data
+        return
+
+    def json(self) -> Any:
+        """
+            Return the JSON envelope.
+
+            :returns: ``{"data": ...}``.
+        """
+        rtnval = {"data": self._data}
+        return rtnval
+
+
 class MockProxmoxClient:
     """
         In-memory stand-in for :class:`ProxmoxClient`.
@@ -445,12 +477,15 @@ class MockProxmoxClient:
         through the same public attributes as the real client.
     """
 
-    def __init__(self, *, node_names: List[str] = None) -> None:
+    def __init__(self, *, node_names: List[str] = None,
+                 bridges: Optional[List[str]] = None) -> None:
         """
             Construct a MockProxmoxClient with one or more cluster nodes.
 
             :param node_names: The cluster node names; a single default
                 node is used when omitted.
+            :param bridges: Pre-provisioned bridges present on every node;
+                defaults to the spec factory's ``vmbr-test``.
         """
         effective_nodes = node_names
         if effective_nodes is None:
@@ -463,6 +498,19 @@ class MockProxmoxClient:
                                                 online=True))
 
         self.bridges_state: Dict[str, Dict[str, Any]] = {}
+        effective_bridges = bridges if bridges is not None else ["vmbr-test"]
+        for node in self.nodes_state:
+            pool = self.bridges_state.setdefault(node.name, {})
+            for bridge in effective_bridges:
+                pool[bridge] = ProxmoxNetworkInterface(
+                    iface=bridge, iface_type="bridge", active=True)
+        # Raw-call state: ISO volumes per storage, VM config and firewall
+        # options per VMID, and a log of (method, leaf) calls.
+        self.iso_state: Dict[str, Dict[str, bytes]] = {}
+        self.vm_config: Dict[int, Dict[str, Any]] = {}
+        self.firewall_options: Dict[int, Dict[str, Any]] = {}
+        self.raw_calls: List[Any] = []
+        self.fail_raw: Optional[str] = None
         self.vms_state: Dict[int, Dict[str, Any]] = {}
         self.firewall_rules: Dict[int, List[Any]] = {}
         self.snippets_state: Dict[str, str] = {}
@@ -480,6 +528,71 @@ class MockProxmoxClient:
         self.firewall = _MockFirewallGroup(owner=self)
         self.storage = _MockStorageGroup(owner=self)
         return
+
+    def request(self, *, method: str, leaf: str,
+                params: Optional[Dict[str, Any]] = None,
+                form_body: Any = None,
+                headers: Optional[Dict[str, str]] = None,
+                aspects: Any = None) -> _MockResponse:
+        """
+            Serve the raw calls the venue sends through
+            ``ProxmoxClient.request`` (ISO upload / list / delete, VM
+            config, VM firewall options).
+
+            :param method: The HTTP method.
+            :param leaf: The ``/api2/json/...`` leaf.
+            :param params: Query parameters.
+            :param form_body: Form fields, or a multipart body (bytes).
+            :param headers: Request headers.
+            :param aspects: Behaviour control (unused).
+
+            :returns: A :class:`_MockResponse`.
+        """
+        _ = aspects
+        self.raw_calls.append((method, leaf))
+        if self.fail_raw is not None and self.fail_raw in leaf:
+            rtnval = _MockResponse(status_code=500, data=None, url=leaf)
+            return rtnval
+        parts = [unquote(p) for p in leaf.split("/")[3:]]
+        data: Any = None
+        if parts[2] == "storage" and parts[-1] == "upload":
+            storage = parts[3]
+            body = form_body if isinstance(form_body, bytes) else b""
+            marker = b'filename="'
+            start = body.index(marker) + len(marker)
+            filename = body[start:body.index(b'"', start)].decode("utf-8")
+            payload = body.split(b"\r\n\r\n", 2)[2].rsplit(b"\r\n--", 1)[0]
+            assert b'name="content"\r\n\r\niso' in body
+            assert "multipart/form-data" in headers["Content-Type"]
+            pool = self.iso_state.setdefault(storage, {})
+            if filename in pool:
+                rtnval = _MockResponse(status_code=500, data=None, url=leaf)
+                return rtnval
+            pool[filename] = payload
+        elif parts[2] == "storage" and parts[4] == "content":
+            storage = parts[3]
+            pool = self.iso_state.setdefault(storage, {})
+            if method == "GET":
+                assert params == {"content": "iso"}
+                data = [{"volid": "{}:iso/{}".format(storage, name)}
+                        for name in pool]
+            else:
+                pool.pop(parts[5].split("/", 1)[1], None)
+        elif parts[2] == "qemu" and parts[-1] == "config":
+            vmid = int(parts[3])
+            config = self.vm_config.setdefault(
+                vmid, {"net0": "virtio=BC:24:11:00:00:01,bridge=vmbr0"})
+            if method == "GET":
+                data = dict(config)
+            else:
+                config.update(form_body)
+        elif parts[2] == "qemu" and parts[-1] == "options":
+            self.firewall_options[int(parts[3])] = dict(form_body)
+        else:
+            raise AssertionError("unexpected raw call {} {}".format(method,
+                                                                   leaf))
+        rtnval = _MockResponse(status_code=200, data=data, url=leaf)
+        return rtnval
 
     def next_upid(self) -> str:
         """
@@ -519,6 +632,16 @@ class RecordingVpnControlPlane:
         self.minted_authkey: str = minted_authkey
         self.deleted_device_ids: List[str] = []
         return
+
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects=None):
+        """
+            Hand out the fixed test auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
 
     def delete_device(self, *, device_id: str, aspects: Any) -> None:
         """

@@ -119,9 +119,10 @@ def test_apply_with_vpn_join_injects_userdata(venue, credential,
         tailscale bring-up reference.
     """
     spec = basic_spec(with_vpn=True)
+    # MYT-081 (D42 P5): the auth key is minted through a control plane.
     provisioner = _provisioner(
         venue=venue, credential=credential, project_config=project_config,
-        spec=spec, mock_client=mock_client,
+        spec=spec, mock_client=mock_client, vpn_control_plane=_RecordingVPN(),
     )
     provisioner.apply(aspects=aspects)
 
@@ -226,6 +227,23 @@ class _RecordingVPN:
         self.deleted_ids: list = []
         self.minted_authkey: str = "tskey-test"
         return
+
+    def mint_authkey(self, *, reusable: bool, ephemeral: bool, tags: list,
+                     ttl_seconds: int, aspects=None) -> str:
+        """
+            Mint the deterministic key (IVPNControlPlane protocol; MYT-081,
+            D42 P5).
+        """
+        rtnval = self.minted_authkey
+        return rtnval
+
+    def list_devices(self, *, aspects=None) -> list:
+        """
+            No registered devices.
+        """
+        rtnval: list = []
+        return rtnval
+
 
     def delete_device(self, *, device_id: str, aspects) -> None:
         """
@@ -364,13 +382,15 @@ def test_default_aspects_substituted_when_omitted(venue, credential,
                                                   project_config,
                                                   mock_client) -> None:
     """
-        Methods accept aspects=None and substitute a default run identifier.
+        MYT-589 (D42 P5/P6): there is no default run identifier any more;
+        apply without aspects.runid raises and creates nothing.
     """
     spec = basic_spec()
     provisioner = _provisioner(
         venue=venue, credential=credential, project_config=project_config,
         spec=spec, mock_client=mock_client,
     )
-    result = provisioner.apply(aspects=None)
-    assert len(result.created) > 0
+    with testbase.raises(SchemaSemanticError):
+        provisioner.apply(aspects=None)
+    assert mock_client.list_devices() == []
     return

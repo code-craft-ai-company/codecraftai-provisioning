@@ -139,3 +139,61 @@ def render_hostnames(*, template: str, contexts: List[Dict[str, Any]]) -> List[s
         raise SchemaSemanticError(err_msg)
 
     return rendered
+
+
+# Tokens a VPN join ``hostname_template`` may use (D42 MYT-418):
+#   {name}           the instance's logical name
+#   {instance_name}  alias of {name}
+#   {index}          the instance's position among the venue's instances
+#   {run_id}         the provisioning run id
+# Any other token is rejected by render_hostname (SchemaSemanticError).
+HOSTNAME_TEMPLATE_TOKENS = ("name", "instance_name", "index", "run_id")
+
+
+def instance_hostname_context(*, instance_name: str, index: int = 0,
+                              run_id: Any = None) -> Dict[str, Any]:
+    """
+        Build the documented rendering context for a join hostname.
+
+        :param instance_name: The instance's logical name.
+        :param index: The instance's position among the venue's instances.
+        :param run_id: The run id; when None the ``{run_id}`` token is not
+                       available and a template using it is rejected.
+
+        :returns: The context dict for :func:`render_hostname`.
+    """
+    rtnval: Dict[str, Any] = {
+        "name": instance_name,
+        "instance_name": instance_name,
+        "index": index,
+    }
+    if run_id is not None:
+        rtnval["run_id"] = run_id
+    return rtnval
+
+
+def render_instance_hostname(*, instance: Any, index: int = 0,
+                             run_id: Any = None) -> str:
+    """
+        Render the VPN join hostname of an instance (shared by every venue
+        for cloud-init and for destroy-time de-registration).
+
+        :param instance: A CloudInstance with a ``vpn_join``.
+        :param index: The instance's position among the venue's instances.
+        :param run_id: The provisioning run id.
+
+        :returns: The rendered, DNS-validated hostname.
+
+        :raises: SchemaSemanticError when the instance has no vpn_join, the
+                 template uses an unknown token, or the result is not a valid
+                 DNS name.
+    """
+    vpn_join = getattr(instance, "vpn_join", None)
+    if vpn_join is None:
+        err_msg = "render_instance_hostname requires an instance with vpn_join."
+        raise SchemaSemanticError(err_msg)
+    context = instance_hostname_context(instance_name=instance.name,
+                                        index=index, run_id=run_id)
+    rtnval = render_hostname(template=vpn_join.hostname_template,
+                             context=context)
+    return rtnval
