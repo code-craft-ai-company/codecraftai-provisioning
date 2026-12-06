@@ -16,12 +16,14 @@ from ccai import testbase
 
 import base64
 import fnmatch
+import inspect
+import os
 import uuid
 
 from typing import Any, Dict, List
 
 from ccai.credentials.awsaccesskeycredential import AwsAccessKeyCredential
-from ccai.errors.exceptions import ConfigurationError
+from ccai.errors.exceptions import ConfigurationError, SkipError
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
 from ccai.interfaces.vpnjoinspec import VPNJoinSpec
 from ccai.provisioning.aspects.provisioningaspects import ProvisioningAspects
@@ -46,8 +48,11 @@ from ccai.provisioning.venues.aws.awscloudprovisioner import (
 )
 from ccai.provisioning.venues.aws.awserrors import AwsValidationError
 from ccai.provisioning.venues.aws.awsregionconfig import AwsRegionConfig
+from ccai.provisioning.venues.aws.awsboto3sessionfactory import (
+    AwsBoto3SessionFactory
+)
 from ccai.provisioning.venues.aws.resources.bucketmanager import (
-    _aws_bucket_name
+    BucketManager, _aws_bucket_name
 )
 from ccai.provisioning.venues.aws.resources.imageresolver import (
     ImageResolver
@@ -57,6 +62,7 @@ from ccai.provisioning.venues.aws.resources.keypairmanager import (
 )
 from ccai.provisioning.model.cloud.cloudkeypair import CloudKeyPair
 from ccai.restclient.aws.awserror import ClientError
+from ccai.restclient.aws.serviceclients import S3Client
 
 from ccai.tests.provisioning.venues.aws._fakeaws import (
     FakeAwsSessionFactory, FakeEc2Client, FakeS3Client
@@ -217,7 +223,8 @@ class _VersioningS3(FakeS3Client):
 
     def put_bucket_versioning(self, **kwargs: Any) -> Dict[str, Any]:
         self.versioning_calls.append(dict(kwargs))
-        return {}
+        rtnval = super().put_bucket_versioning(**kwargs)
+        return rtnval
 
     def delete_bucket(self, **kwargs: Any) -> Dict[str, Any]:
         if self.delete_failure is not None:
@@ -457,18 +464,293 @@ def test_bucket_versioning_is_applied() -> None:
     return
 
 
-def test_bucket_versioning_without_client_support_fails_validate() -> None:
+def test_bucket_versioning_passes_validate() -> None:
     """
-        MYT-402 interim: a client without PutBucketVersioning (restclient-aws
-        1.3.0) is rejected at validate, not silently ignored.
+        MYT-402: restclient-aws 1.4.0 sets bucket versioning, so validate()
+        accepts ``versioning=True`` (it was rejected while the client could
+        not set it).
     """
     spec = basic_spec()
     spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1",
                                       versioning=True)]
-    with testbase.raises(AwsValidationError) as caught:
-        _provisioner(spec=spec, factory=_factory()).validate(
-            aspects=_aspects())
-    assert "versioning" in str(caught.exception)
+    provisioner = _provisioner(spec=spec, factory=_factory())
+    provisioner.validate(aspects=_aspects())
+    return
+
+
+def test_bucket_versioning_turned_on_at_apply() -> None:
+    """
+        MYT-402: after apply the bucket reports versioning Enabled.
+    """
+    s3 = _VersioningS3()
+    spec = basic_spec()
+    spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1",
+                                      versioning=True)]
+    _provisioner(spec=spec, factory=_factory(s3=s3)).apply(aspects=_aspects())
+
+    bucket = _aws_bucket_name(run_id="testrun01", name="bkt-a")
+    assert s3.get_bucket_versioning(Bucket=bucket) == {"Status": "Enabled"}
+    return
+
+
+def test_bucket_without_versioning_is_not_versioned() -> None:
+    """
+        MYT-402: versioning=False sends no PutBucketVersioning.
+    """
+    s3 = _VersioningS3()
+    spec = basic_spec()
+    spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1",
+                                      versioning=False)]
+    _provisioner(spec=spec, factory=_factory(s3=s3)).apply(aspects=_aspects())
+
+    assert s3.versioning_calls == []
+    return
+
+
+def _versioned_bucket_world() -> Any:
+    """
+        Apply one versioned bucket and fill it with two versions of one key,
+        a delete marker on another, and a live object.
+    """
+    s3 = _VersioningS3()
+    spec = basic_spec()
+    spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1",
+                                      versioning=True)]
+    provisioner = _provisioner(spec=spec, factory=_factory(s3=s3))
+    provisioner.apply(aspects=_aspects())
+    bucket = _aws_bucket_name(run_id="testrun01", name="bkt-a")
+    s3.put_object(Bucket=bucket, Key="model.bin")
+    s3.put_object(Bucket=bucket, Key="model.bin")
+    s3.put_object(Bucket=bucket, Key="gone.txt")
+    s3.delete_object(Bucket=bucket, Key="gone.txt")
+    s3.put_object(Bucket=bucket, Key="dir/readme md")
+    rtnval = (s3, provisioner, bucket)
+    return rtnval
+
+
+def test_destroy_empties_versioned_bucket_then_deletes_it() -> None:
+    """
+        MYT-402: destroy removes every version and delete marker, then the
+        bucket itself.
+    """
+    s3, provisioner, bucket = _versioned_bucket_world()
+
+    provisioner.destroy(aspects=_aspects(confirm=True))
+
+    assert bucket not in s3.buckets
+    return
+
+
+def test_destroy_deletes_by_key_and_version_id() -> None:
+    """
+        MYT-402: DeleteObjects names each version and delete marker by
+        version id (a key-only delete would just add a delete marker).
+    """
+    s3, provisioner, bucket = _versioned_bucket_world()
+    expected = sorted((obj["Key"], obj["VersionId"])
+                      for obj in s3.buckets[bucket]["Objects"])
+
+    provisioner.destroy(aspects=_aspects(confirm=True))
+
+    sent = [(item["Key"], item.get("VersionId", None))
+            for call in s3.named("delete_objects")
+            for item in call["Delete"]["Objects"]]
+    assert sorted(sent) == expected
+    assert len(expected) == 5
+    return
+
+
+def test_destroy_empties_before_deleting_bucket() -> None:
+    """
+        MYT-402: the bucket is listed and emptied before DeleteBucket.
+    """
+    s3, provisioner, bucket = _versioned_bucket_world()
+
+    provisioner.destroy(aspects=_aspects(confirm=True))
+
+    order = [name for name, kwargs in s3.calls
+             if kwargs.get("Bucket", None) == bucket]
+    assert order[-3:] == ["list_object_versions", "delete_objects",
+                          "delete_bucket"]
+    return
+
+
+def test_destroy_empties_unversioned_bucket() -> None:
+    """
+        MYT-402: an unversioned bucket's objects (version id ``null``) are
+        deleted too, so a used bucket no longer survives destroy.
+    """
+    s3 = _VersioningS3()
+    spec = basic_spec()
+    spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1")]
+    provisioner = _provisioner(spec=spec, factory=_factory(s3=s3))
+    provisioner.apply(aspects=_aspects())
+    bucket = _aws_bucket_name(run_id="testrun01", name="bkt-a")
+    s3.put_object(Bucket=bucket, Key="a.txt")
+
+    provisioner.destroy(aspects=_aspects(confirm=True))
+
+    assert bucket not in s3.buckets
+    assert s3.named("delete_objects")[0]["Delete"]["Objects"] == [
+        {"Key": "a.txt", "VersionId": "null"}]
+    return
+
+
+def test_destroy_empty_bucket_sends_no_delete_objects() -> None:
+    """
+        MYT-402: an empty bucket goes straight to DeleteBucket.
+    """
+    s3 = _VersioningS3()
+    spec = basic_spec()
+    spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1")]
+    provisioner = _provisioner(spec=spec, factory=_factory(s3=s3))
+    provisioner.apply(aspects=_aspects())
+
+    provisioner.destroy(aspects=_aspects(confirm=True))
+
+    assert s3.named("delete_objects") == []
+    assert len(s3.named("delete_bucket")) == 1
+    return
+
+
+def test_destroy_surfaces_per_key_delete_failures() -> None:
+    """
+        MYT-402: a key S3 refuses to delete is raised by destroy (the bucket
+        stays), never swallowed.
+    """
+    s3, provisioner, bucket = _versioned_bucket_world()
+    s3.delete_object_failures["model.bin"] = "AccessDenied"
+
+    with testbase.raises(ProvisioningDestroyError) as caught:
+        provisioner.destroy(aspects=_aspects(confirm=True))
+
+    steps = [step for step, _ in caught.exception.failures]
+    assert steps == ["bucket {}".format(bucket)]
+    assert "model.bin" in str(caught.exception)
+    assert "AccessDenied" in str(caught.exception)
+    assert bucket in s3.buckets
+    assert s3.named("delete_bucket") == []
+    return
+
+
+class _ErrorsInResponseS3(_VersioningS3):
+    """
+        S3 fake answering DeleteObjects boto3-style: per-key failures come
+        back in ``Errors`` instead of raising.
+    """
+
+    def delete_objects(self, **kwargs: Any) -> Dict[str, Any]:
+        self._note("delete_objects", kwargs)
+        item = kwargs["Delete"]["Objects"][0]
+        rtnval = {"Deleted": [], "Errors": [{
+            "Key": item["Key"], "VersionId": item.get("VersionId", None),
+            "Code": "AccessDenied", "Message": "Access Denied"}]}
+        return rtnval
+
+
+def test_destroy_surfaces_errors_returned_in_response() -> None:
+    """
+        MYT-402: per-key failures a client returns in ``Errors`` are raised
+        too, independent of the client's Quiet default.
+    """
+    s3 = _ErrorsInResponseS3()
+    spec = basic_spec()
+    spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1")]
+    provisioner = _provisioner(spec=spec, factory=_factory(s3=s3))
+    provisioner.apply(aspects=_aspects())
+    bucket = _aws_bucket_name(run_id="testrun01", name="bkt-a")
+    s3.put_object(Bucket=bucket, Key="locked.txt")
+
+    with testbase.raises(ProvisioningDestroyError) as caught:
+        provisioner.destroy(aspects=_aspects(confirm=True))
+
+    error = caught.exception.failures[0][1]
+    assert isinstance(error, ClientError)
+    assert error.code == "DeleteObjectsError"
+    assert "locked.txt" in str(error)
+    assert bucket in s3.buckets
+    return
+
+
+def test_destroy_leaves_other_runs_buckets_untouched() -> None:
+    """
+        MYT-402: only buckets carrying this run's ownership tags are listed
+        and emptied.
+    """
+    s3 = _VersioningS3()
+    spec = basic_spec()
+    spec.buckets = [CloudObjectBucket(name="bkt-a", region="us-east-1")]
+    other = _provisioner(spec=spec, factory=_factory(s3=s3))
+    other.apply(aspects=_aspects(runid="otherrun"))
+    other_bucket = _aws_bucket_name(run_id="otherrun", name="bkt-a")
+    s3.put_object(Bucket=other_bucket, Key="keep.txt")
+    s3.create_bucket(Bucket="untagged-bucket")
+    s3.put_object(Bucket="untagged-bucket", Key="keep.txt")
+
+    mine = _provisioner(spec=spec, factory=_factory(s3=s3))
+    mine.apply(aspects=_aspects())
+    mine.destroy(aspects=_aspects(confirm=True))
+
+    touched = {kwargs["Bucket"] for name, kwargs in s3.calls
+               if name in ("list_object_versions", "delete_objects",
+                           "delete_bucket")}
+    assert touched == {_aws_bucket_name(run_id="testrun01", name="bkt-a")}
+    assert len(s3.buckets[other_bucket]["Objects"]) == 1
+    assert len(s3.buckets["untagged-bucket"]["Objects"]) == 1
+    return
+
+
+def test_bucket_calls_bind_to_restclient_aws_signatures() -> None:
+    """
+        MYT-402: the keywords the venue sends bind to restclient-aws 1.4.0's
+        S3Client methods (the fakes accept ``**kwargs`` and would not notice
+        a misspelt keyword).
+    """
+    s3, provisioner, bucket = _versioned_bucket_world()
+    provisioner.destroy(aspects=_aspects(confirm=True))
+
+    for name in ("put_bucket_versioning", "list_object_versions",
+                 "delete_objects", "delete_bucket"):
+        method = getattr(S3Client, name)
+        calls = s3.named(name)
+        assert len(calls) > 0, name
+        for kwargs in calls:
+            inspect.signature(method).bind(None, **kwargs)
+    return
+
+
+def test_live_versioned_bucket_destroy() -> None:
+    """
+        MYT-402 against real S3: apply a versioned bucket, write versions and
+        a delete marker, destroy, and check the bucket is gone.  Needs
+        RUN_LIVE_AWS_S3=1 and AWS credentials; never runs in the gate.
+    """
+    if os.environ.get("RUN_LIVE_AWS_S3", "") != "1":
+        err_msg = ("Needs real S3: set RUN_LIVE_AWS_S3=1 with "
+                   "AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_REGION.")
+        raise SkipError(err_msg)
+
+    region = os.environ.get("AWS_REGION", "us-east-1")
+    credential = AwsAccessKeyCredential(
+        identifier="aws-live", categories=["aws-access-key"],
+        keyid=os.environ["AWS_ACCESS_KEY_ID"],
+        secret=os.environ["AWS_SECRET_ACCESS_KEY"])
+    factory = AwsBoto3SessionFactory(
+        credential=credential,
+        region_config=AwsRegionConfig(region=region,
+                                      availability_zone=region + "a"))
+    run_id = "live{}".format(uuid.uuid4().hex[:8])
+    manager = BucketManager(session_factory=factory)
+    desired = CloudObjectBucket(name="ver", region=region, versioning=True)
+    created = manager.ensure(desired=desired, run_id=run_id,
+                             default_tags=[], aspects=_aspects())
+    bucket = created.venue_id
+    assert factory.client(service_name="s3").get_bucket_versioning(
+        Bucket=bucket) == {"Status": "Enabled"}
+
+    manager.destroy(run_id=run_id, aspects=_aspects(confirm=True))
+
+    assert manager.find(run_id=run_id, name="ver") is None
     return
 
 

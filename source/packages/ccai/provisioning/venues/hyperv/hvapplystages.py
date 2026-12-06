@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-import os
+import logging
 
 from typing import Any, Dict, List, Optional
 
@@ -41,7 +41,6 @@ from ccai.provisioning.model.vpn.hostnametemplate import (
     render_instance_hostname
 )
 
-from ccai.provisioning.venues.hyperv.hverrors import HvValidationError
 from ccai.provisioning.venues.hyperv.hvhostconfig import HvHostConfig
 
 from ccai.provisioning.venues.hyperv.hvnotestranslator import (
@@ -51,7 +50,11 @@ from ccai.provisioning.venues.hyperv.hvresolver import HvResolver
 from ccai.provisioning.venues.runscope import raise_foreign_resource_conflict
 
 
+logger = logging.getLogger(__name__)
 
+#: The codecraftai-interop-hyperv release that added the host / VHDX file
+#: writes the bootstrap delivery uses (MYT-082).
+FILE_TRANSFER_INTEROP_RELEASE = "codecraftai-interop-hyperv 1.4.0"
 
 #: Guest path of the Windows first-boot script injected into the boot VHDX.
 SETUP_COMPLETE_GUEST_PATH = "Windows/Setup/Scripts/SetupComplete.cmd"
@@ -61,10 +64,10 @@ def client_can_write_host_files(*, client: Any) -> bool:
     """
         Whether the Hyper-V client can write a file on the host.
 
-        The NoCloud ``cidata`` ISO is built locally and must be written to
-        the host before it is attached.  codecraftai-interop-hyperv 1.3.0
-        has no host-side write (upstream follow-up, D11 / D42); a client
-        offering ``host.write_file(*, path, content, aspects)`` enables it.
+        The NoCloud ``cidata`` ISO is built locally and written to the host
+        with ``host.write_file(*, path, content, aspects)`` before it is
+        attached (MYT-082).  codecraftai-interop-hyperv 1.4.0 and later
+        offer it; validate refuses a client without it.
 
         :param client: The HypervClient interop client.
 
@@ -77,8 +80,11 @@ def client_can_write_host_files(*, client: Any) -> bool:
 
 def client_can_inject_vhdx_files(*, client: Any) -> bool:
     """
-        Whether the Hyper-V client can place a file inside a VHDX (the
-        Windows ``SetupComplete.cmd`` route); absent in interop-hyperv 1.3.0.
+        Whether the Hyper-V client can place a file inside a VHDX with
+        ``vhdx.inject_file(*, vhdx_path, guest_path, content, aspects)`` (the
+        Windows ``SetupComplete.cmd`` route, MYT-082).
+        codecraftai-interop-hyperv 1.4.0 and later offer it; validate
+        refuses a client without it.
 
         :param client: The HypervClient interop client.
 
@@ -375,13 +381,56 @@ class HvApplyStages:
         self._client.vms.set_vm_notes(name=inst.name, notes=notes,
                                       aspects=aspects)
 
-        self._deliver_cloud_init(inst=inst, is_windows=is_windows,
-                                 keypair_index=keypair_index,
-                                 vpn_authkeys=vpn_authkeys, aspects=aspects,
-                                 rendered_hostname=rendered_hostname,
-                                 boot_vhdx=boot_vhdx)
+        try:
+            self._deliver_cloud_init(inst=inst, is_windows=is_windows,
+                                     keypair_index=keypair_index,
+                                     vpn_authkeys=vpn_authkeys,
+                                     aspects=aspects,
+                                     rendered_hostname=rendered_hostname,
+                                     boot_vhdx=boot_vhdx)
+        except Exception:
+            # MYT-082: a VM whose bootstrap never arrived must not stay
+            # behind, or the next apply adopts it as existing and it never
+            # gets its keys / hostname / VPN join.  The delivery error is
+            # re-raised unchanged; ConfigurationError / SemanticError are
+            # BaseException and pass straight through.
+            self._discard_unbootstrapped_vm(name=inst.name,
+                                            boot_vhdx=boot_vhdx,
+                                            aspects=aspects)
+            raise
 
         self._client.vms.start_vm(name=inst.name, aspects=aspects)
+        return
+
+    def _discard_unbootstrapped_vm(self, *, name: str, boot_vhdx: str,
+                                   aspects: Any) -> None:
+        """
+            Remove a just-created, never-started VM and its boot VHDX after
+            its bootstrap delivery failed (MYT-082).
+
+            Called while the delivery error is in flight, so a failure here
+            is logged and does not replace that error.
+
+            :param name: The VM name.
+            :param boot_vhdx: The VM's differencing boot VHDX path.
+            :param aspects: The AspectsRunner.
+
+            :returns: ``None``.
+        """
+        try:
+            self._client.vms.remove_vm(name=name, aspects=aspects)
+        except Exception as xcpt:
+            logger.warning("Hyper-V apply could not remove VM %r after its "
+                           "bootstrap delivery failed: %s: %s", name,
+                           type(xcpt).__name__, xcpt)
+            return
+        try:
+            self._client.vhdx.delete_vhdx(path=boot_vhdx, aspects=aspects)
+        except Exception as xcpt:
+            logger.warning("Hyper-V apply could not delete boot VHDX %r "
+                           "after the bootstrap delivery of VM %r failed: "
+                           "%s: %s", boot_vhdx, name, type(xcpt).__name__,
+                           xcpt)
         return
 
     def _reconcile_vm(self, *, inst: Any,
@@ -446,8 +495,9 @@ class HvApplyStages:
             Render the bootstrap payload of a VM and deliver it to the host
             (MYT-082): the NoCloud ``cidata`` ISO is built locally, written
             to the host and attached; a Windows ``SetupComplete.cmd`` is
-            injected into the boot VHDX.  An instance without bootstrap
-            content gets nothing attached.
+            injected into the boot VHDX while the VM is still off.  An
+            instance without bootstrap content gets nothing attached.  A
+            failed write raises, and ``_create_vm`` removes the VM.
 
             :param inst: The neutral CloudInstance.
             :param is_windows: Whether the guest is a Windows family.
@@ -460,13 +510,13 @@ class HvApplyStages:
 
             :returns: ``None``.
 
-            :raises: HvValidationError when the client cannot deliver the
-                payload (validate reports this before anything is created).
+            :raises: whatever ``host.write_file`` / ``vhdx.inject_file`` /
+                ``add_vm_dvd_drive`` raise (HypervCmdletError for a host
+                failure).
         """
         if not instance_needs_bootstrap_file(instance=inst,
                                              is_windows=is_windows):
             return
-        self.require_bootstrap_route(instance=inst, is_windows=is_windows)
 
         authkey = vpn_authkeys.get(inst.name, "")
         if rendered_hostname is None or len(rendered_hostname) == 0:
@@ -509,7 +559,9 @@ class HvApplyStages:
     def bootstrap_route_errors(self, *, spec: Any) -> List[Dict[str, str]]:
         """
             List the instances whose bootstrap file the client cannot
-            deliver to the host (MYT-082, D42).
+            deliver to the host (MYT-082): a guard against a client older
+            than codecraftai-interop-hyperv 1.4.0 (or a stand-in without
+            the file writes), reported by validate.
 
             :param spec: The HypervSpec.
 
@@ -528,26 +580,6 @@ class HvApplyStages:
         rtnval = out
         return rtnval
 
-    def require_bootstrap_route(self, *, instance: Any,
-                                is_windows: bool) -> None:
-        """
-            Raise when an instance's bootstrap file cannot be delivered.
-
-            :param instance: The neutral CloudInstance.
-            :param is_windows: Whether the guest is a Windows family.
-
-            :returns: ``None``.
-
-            :raises: HvValidationError
-        """
-        problem = self._bootstrap_route_problem(is_windows=is_windows)
-        if problem is not None:
-            err_msg_lines = [problem]
-            err_msg_lines.append("INSTANCE: {}".format(instance.name))
-            err_msg = os.linesep.join(err_msg_lines)
-            raise HvValidationError(err_msg)
-        return
-
     def _bootstrap_route_problem(self, *, is_windows: bool) -> Optional[str]:
         """
             Describe why the bootstrap file cannot be delivered, if so.
@@ -560,15 +592,17 @@ class HvApplyStages:
         if is_windows is True:
             if not client_can_inject_vhdx_files(client=self._client):
                 rtnval = ("Windows bootstrap (SetupComplete.cmd for the "
-                          "vpn_join) needs a VHDX file-injection primitive "
-                          "that codecraftai-interop-hyperv does not offer "
-                          "yet (upstream follow-up).")
+                          "vpn_join) is injected into the boot VHDX with "
+                          "client.vhdx.inject_file, which this Hyper-V "
+                          "client does not offer; {} or later is "
+                          "required.").format(FILE_TRANSFER_INTEROP_RELEASE)
         elif not client_can_write_host_files(client=self._client):
             rtnval = ("Linux bootstrap (SSH keys, vpn_join, Python "
-                      "environments or a user-data script) needs the "
-                      "cloud-init cidata ISO written to the Hyper-V host, "
-                      "and codecraftai-interop-hyperv offers no host-side "
-                      "file write yet (upstream follow-up, D11).")
+                      "environments or a user-data script) writes the "
+                      "cloud-init cidata ISO to the Hyper-V host with "
+                      "client.host.write_file, which this Hyper-V client "
+                      "does not offer; {} or later is required."
+                      ).format(FILE_TRANSFER_INTEROP_RELEASE)
         return rtnval
 
     def _record_vpn(self, *, instance: Any,

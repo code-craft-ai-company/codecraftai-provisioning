@@ -296,6 +296,43 @@ class _MockPrimitive:
         return results
 
 
+class _MockWaitablePrimitive(_MockPrimitive):
+    """
+        A mock workload primitive that also offers ``wait_for_ready``, as
+        the interop StatefulSet and DaemonSet primitives do.
+    """
+
+    def __init__(self, *, kind: str, store: Dict[str, _RecordInfo]) -> None:
+        """
+            Initialise the mock primitive.
+
+            :param kind: The Kubernetes kind.
+            :param store: The shared in-memory resource store.
+
+            :returns: ``None``.
+        """
+        super().__init__(kind=kind, store=store)
+        self.waits: List[Any] = []
+        return
+
+    def wait_for_ready(self, *, name: str, namespace: str = "default",
+                       aspects: Any = None) -> _RecordInfo:
+        """
+            Record the wait and return the resource (always ready).
+
+            :param name: The resource name.
+            :param namespace: The target namespace.
+            :param aspects: Behaviour control, recorded.
+
+            :returns: A :class:`_RecordInfo`.
+
+            :raises: ``KeyError`` when the resource is absent.
+        """
+        self.waits.append((name, namespace, aspects))
+        rtnval = self._store[self._key(name=name)]
+        return rtnval
+
+
 class _MockNamespacePrimitive(_MockPrimitive):
     """
         A mock namespace primitive (no namespace argument).
@@ -355,8 +392,10 @@ class MockKubernetesClient:
         self.jobs = _MockPrimitive(kind="Job", store=self._store)
         self.deployments = _MockPrimitive(kind="Deployment",
                                           store=self._store)
-        self.statefulsets = _MockPrimitive(kind="StatefulSet",
-                                           store=self._store)
+        self.statefulsets = _MockWaitablePrimitive(kind="StatefulSet",
+                                                   store=self._store)
+        self.daemonsets = _MockWaitablePrimitive(kind="DaemonSet",
+                                                 store=self._store)
         self.services = _MockPrimitive(kind="Service", store=self._store)
         self.pvcs = _MockPrimitive(kind="Pvc", store=self._store)
         self.namespaces = _MockNamespacePrimitive(kind="Namespace",

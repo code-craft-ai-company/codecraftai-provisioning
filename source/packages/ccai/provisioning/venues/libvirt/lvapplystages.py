@@ -61,11 +61,11 @@ def client_can_upload_volumes(*, client: Any) -> bool:
     """
         Whether the libvirt client can upload bytes into a volume.
 
-        The seed ISO is built locally and must be uploaded into its pool
-        volume (``virsh vol-upload``).  codecraftai-interop-libvirt 1.3.0
-        has no such call (upstream request); a client offering
-        ``volumes.upload_volume(*, pool_name, name, content, aspects)``
-        enables the seed route.
+        The seed ISO is built locally and uploaded into its pool volume
+        with ``volumes.upload_volume(*, pool_name, name, content, aspects)``
+        (``virsh vol-upload``, MYT-084).  codecraftai-interop-libvirt 1.4.0
+        and later offer it; validate refuses a client without it for an
+        instance that needs a seed.
 
         :param client: The libvirt interop client.
 
@@ -253,7 +253,9 @@ class LvApplyStages:
     def check_seed_route(self, *, spec: LibvirtSpec) -> List[str]:
         """
             List the instances that need a NoCloud seed the client cannot
-            deliver (MYT-084, D42).
+            deliver (MYT-084): a guard against a client older than
+            codecraftai-interop-libvirt 1.4.0 (or a stand-in without
+            ``volumes.upload_volume``), reported by validate.
 
             :param spec: The :class:`LibvirtSpec`.
 
@@ -673,6 +675,12 @@ class LvApplyStages:
             Build the cloud-init NoCloud seed ISO locally and upload it into
             its pool volume (MYT-084).
 
+            A seed volume this run left behind (an earlier attempt that
+            failed before its domain was defined, or the domain being
+            recreated) is deleted first and created again at the new
+            image's size, because ``upload_volume`` refuses a volume smaller
+            than the image.
+
             :param spec: The :class:`LibvirtSpec`.
             :param instance: The neutral :class:`CloudInstance`.
             :param run_id: The provisioning run id.
@@ -684,15 +692,17 @@ class LvApplyStages:
             :returns: The on-host seed-ISO path, or ``None`` when the
                 domain needs no seed and the client cannot upload one.
 
-            :raises: LvValidationError when the instance needs a seed the
-                client cannot deliver (validate reports this up front).
+            :raises: LvValidationError when the instance needs a seed and
+                the client has no ``volumes.upload_volume`` (validate
+                reports this up front).
         """
         if not client_can_upload_volumes(client=self._client):
             if instance_needs_seed(instance=instance, keypairs=spec.keypairs):
                 err_msg_lines = [
                     "The instance needs a cloud-init seed, but the libvirt "
-                    "client cannot upload one (no volumes.upload_volume in "
-                    "codecraftai-interop-libvirt)."]
+                    "client has no volumes.upload_volume; "
+                    "codecraftai-interop-libvirt 1.4.0 or later is "
+                    "required."]
                 err_msg_lines.append("INSTANCE: {}".format(instance.name))
                 err_msg = os.linesep.join(err_msg_lines)
                 raise LvValidationError(err_msg)
@@ -713,6 +723,8 @@ class LvApplyStages:
         )
         image = build_nocloud_iso(user_data=user_data, meta_data=meta_data)
 
+        self._discard_stale_seed(seed_volume_name=seed_volume_name,
+                                 aspects=aspects)
         seed_volume_spec = LibvirtVolumeSpec(name=seed_volume_name,
                                              capacity_bytes=len(image),
                                              volume_format="raw")
@@ -730,3 +742,29 @@ class LvApplyStages:
         )
         rtnval = created.path
         return rtnval
+
+    def _discard_stale_seed(self, *, seed_volume_name: str,
+                            aspects: Any) -> None:
+        """
+            Delete this run's seed volume when an earlier attempt left it in
+            the cloud-init pool (MYT-084).
+
+            Only the volume named by :func:`seed_volume_name_for` for this
+            run is touched: the name carries the run's token (or, for a run
+            verified as legacy, its legacy suffix), which is how the venue
+            owns its volumes.  The caller is about to define the domain that
+            uses it, so no domain of this run has it attached.
+
+            :param seed_volume_name: This run's seed volume name.
+            :param aspects: Behaviour control for the interop client.
+
+            :returns: ``None``.
+        """
+        pool_name = self._config.cloudinit_pool
+        live = self._client.volumes.list_volumes(pool_name=pool_name,
+                                                 aspects=aspects)
+        if any(volume.name == seed_volume_name for volume in live):
+            self._client.volumes.delete_volume(pool_name=pool_name,
+                                               name=seed_volume_name,
+                                               aspects=aspects)
+        return

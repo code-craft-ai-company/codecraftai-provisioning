@@ -18,7 +18,6 @@ from typing import Any, Dict, List, Optional
 
 from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.runscope import run_scoped_token
-from ccai.provisioning.venues.aws.awserrors import AwsValidationError
 from ccai.provisioning.model.cloud.cloudobjectbucket import (
     CloudObjectBucket
 )
@@ -33,6 +32,7 @@ from ccai.provisioning.venues.aws.awstagging import (
     base_resource_tags, to_aws, from_aws, RESOURCE_NAME_TAG_KEY,
     OWNER_TAG_KEY, OWNER_TAG_VALUE, RUN_ID_TAG_KEY
 )
+from ccai.restclient.aws.awserror import ClientError
 
 
 # S3 bucket naming rules: 3..63 characters, lowercase letters, digits,
@@ -205,44 +205,83 @@ class BucketManager:
         )
         return rtnval
 
-    def supports_versioning(self) -> bool:
-        """
-            Whether the S3 client can set bucket versioning.
-
-            restclient-aws 1.3.0 has no PutBucketVersioning (upstream
-            follow-up, MYT-402); validate() rejects ``versioning=True`` until
-            it does instead of silently creating an unversioned bucket.
-
-            :returns: True when ``put_bucket_versioning`` is available.
-        """
-        hook = getattr(self._s3(), "put_bucket_versioning", None)
-        rtnval = hook is not None and callable(hook)
-        return rtnval
-
     def enable_versioning(self, *, bucket_name: str) -> None:
         """
             Enable versioning on a bucket (idempotent).
 
             :param bucket_name: AWS bucket name.
 
-            :raises: AwsValidationError when the client cannot set versioning.
+            :raises: ClientError when S3 refuses PutBucketVersioning.
         """
-        if not self.supports_versioning():
-            err_msg_lines = ["Bucket versioning was requested but the S3 "
-                             "client cannot set it (PutBucketVersioning)."]
-            err_msg_lines.append("BUCKET: {}".format(bucket_name))
-            err_msg = os.linesep.join(err_msg_lines)
-            raise AwsValidationError(err_msg)
         self._s3().put_bucket_versioning(
             Bucket=bucket_name,
             VersioningConfiguration={"Status": "Enabled"},
         )
         return
 
+    def empty_and_delete(self, *, bucket_name: str) -> None:
+        """
+            Empty a bucket, then delete it (MYT-402).
+
+            Every object version and delete marker is listed
+            (ListObjectVersions, all pages) and removed by key and version id
+            (DeleteObjects), so a versioned bucket is emptied too; an
+            unversioned bucket lists its objects with version id ``null``.
+            Then the bucket is deleted.
+
+            Nothing is swallowed: a key S3 did not delete raises (restclient-aws
+            raises ``ClientError`` code ``DeleteObjectsError`` listing every
+            failed key; a client answering with ``Errors`` instead is raised
+            here), and an object written after the listing makes
+            DeleteBucket fail with ``BucketNotEmpty``.
+
+            :param bucket_name: AWS bucket name.
+
+            :raises: ClientError when listing, deleting objects or deleting
+                     the bucket fails.
+        """
+        client = self._s3()
+        listing = client.list_object_versions(Bucket=bucket_name)
+        entries = list(listing.get("Versions", None) or []) + \
+            list(listing.get("DeleteMarkers", None) or [])
+        objects: List[Dict[str, str]] = []
+        for entry in entries:
+            item = {"Key": entry["Key"]}
+            version_id = entry.get("VersionId", None)
+            if version_id is not None:
+                item["VersionId"] = version_id
+            objects.append(item)
+
+        if len(objects) > 0:
+            response = client.delete_objects(
+                Bucket=bucket_name,
+                Delete={"Objects": objects, "Quiet": True},
+            )
+            failed = (response or {}).get("Errors", None) or []
+            if len(failed) > 0:
+                err_msg_lines = ["S3 did not delete every object version "
+                                 "of the bucket."]
+                err_msg_lines.append("BUCKET: {}".format(bucket_name))
+                err_msg_lines.append("FAILED KEYS:")
+                for error in failed:
+                    err_msg_lines.append("    {!r} version={!r}: {} {}".format(
+                        error.get("Key", ""), error.get("VersionId", None),
+                        error.get("Code", ""), error.get("Message", "")))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise ClientError(err_msg, code="DeleteObjectsError")
+
+        client.delete_bucket(Bucket=bucket_name)
+        return
+
     def destroy(self, *, run_id: str, aspects: Any,
                 sweep: Optional[DestroySweep] = None) -> List[str]:
         """
-            Destroy every owned S3 bucket for the run.
+            Destroy every S3 bucket this run owns (owner and run-id tags).
+
+            Each bucket is emptied first, every object version and delete
+            marker included, then deleted (:meth:`empty_and_delete`).  A
+            bucket that fails to empty or delete is recorded on the sweep,
+            never swallowed (MYT-402).
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
@@ -263,13 +302,10 @@ class BucketManager:
                 continue
             if flat.get(RUN_ID_TAG_KEY, None) != run_id:
                 continue
-            # A bucket that still holds objects (or object versions) fails
-            # to delete; the failure is surfaced, never swallowed (MYT-402).
-            # Emptying it needs S3 list/delete-objects calls restclient-aws
-            # does not offer yet (upstream follow-up).
             done = local_sweep.attempt(
                 step="bucket {}".format(bname),
-                func=lambda bname=bname: client.delete_bucket(Bucket=bname))
+                func=lambda bname=bname: self.empty_and_delete(
+                    bucket_name=bname))
             if done:
                 deleted.append(bname)
         if sweep is None:

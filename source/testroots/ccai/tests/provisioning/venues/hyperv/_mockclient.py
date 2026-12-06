@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from ccai.interop.hyperv.model.hypervvhdxinfo import HypervVhdxInfo
 from ccai.interop.hyperv.model.hypervvirtualswitch import (
@@ -299,6 +299,26 @@ class _VhdxGroup:
             del self._store.vhdx_state[path]
         return
 
+    def inject_file(self, *, vhdx_path: str, guest_path: str,
+                    content: bytes, aspects: Any = None) -> None:
+        """
+            Write a file into a VHDX's Windows volume (interop-hyperv 1.4.0
+            ``VhdxGroup.inject_file``).
+
+            :param vhdx_path: The VHDX path (must exist).
+            :param guest_path: The guest path relative to the volume root.
+            :param content: The file bytes.
+            :param aspects: Ignored AspectsRunner.
+
+            :returns: ``None``.
+
+            :raises: RuntimeError when the VHDX does not exist.
+        """
+        if vhdx_path not in self._store.vhdx_state:
+            raise RuntimeError("Mount-VHD: no VHDX at {}".format(vhdx_path))
+        self._store.vhdx_files[(vhdx_path, guest_path)] = bytes(content)
+        return
+
 
 class _HardwareGroup:
     """
@@ -414,10 +434,9 @@ class _AdaptersGroup:
 
 class _HostFilesGroup:
     """
-        In-memory stand-in for the host-side file write the Hyper-V venue
-        needs for the cidata ISO (MYT-082).  codecraftai-interop-hyperv
-        1.3.0 does not offer it yet (upstream follow-up); the mock models
-        the follow-up primitive so the bootstrap path is exercised.
+        In-memory stand-in for the HypervClient ``host`` API group's
+        ``write_file`` (interop-hyperv 1.4.0), which the Hyper-V venue uses
+        to put the cidata ISO on the host (MYT-082).
     """
 
     def __init__(self, *, store: "MockHypervClient") -> None:
@@ -440,7 +459,7 @@ class _HostFilesGroup:
 
             :returns: ``None``.
         """
-        self._store.host_files[path] = content
+        self._store.host_files[path] = bytes(content)
         return
 
 
@@ -463,6 +482,7 @@ class MockHypervClient:
         self.vms_state: Dict[str, HypervVm] = {}
         self.vhdx_state: Dict[str, HypervVhdxInfo] = {}
         self.host_files: Dict[str, bytes] = {}
+        self.vhdx_files: Dict[Tuple[str, str], bytes] = {}
         self._counter: int = 0
 
         self.calls: Dict[str, int] = {

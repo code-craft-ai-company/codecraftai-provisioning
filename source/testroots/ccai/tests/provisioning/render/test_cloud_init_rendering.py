@@ -211,6 +211,22 @@ class AzureCSETests(unittest.TestCase):
         self.assertIn("tskey-SECRET-WIN", protected_text)
         return
 
+    def test_windows_azure_cse_doubles_typographic_single_quotes(self) -> None:
+        """
+            PowerShell closes a single-quoted literal on U+2018, U+2019,
+            U+201A and U+201B as well as on the apostrophe, so a value
+            holding one of them is doubled, not left to end the literal.
+        """
+        hostile = "web\u2019; Remove-Item C:\\ -Recurse #"
+        doc = render_azure_cse(spec=_tailscale_spec(),
+                               authkey="tskey\u2018x'y",
+                               rendered_hostname=hostile,
+                               image_family="windows-server")
+        command = doc["protectedSettings"]["commandToExecute"]
+        self.assertIn("--hostname='web\u2019\u2019; Remove-Item C:\\ -Recurse #'", command)
+        self.assertIn("--auth-key='tskey\u2018\u2018x''y'", command)
+        return
+
 
 class VSphereGuestCustomizationTests(unittest.TestCase):
 

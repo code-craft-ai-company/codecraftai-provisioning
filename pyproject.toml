@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-provisioning"
-version = "1.4.0"
+version = "1.5.0"
 description = "Code Craft AI - Provisioning Package"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -27,15 +27,15 @@ dependencies = [
     "codecraftai-configuration>=1.0.0,<2.0.0",
     "codecraftai-landscaping>=1.5.0,<2.0.0",
     "codecraftai-testbase>=1.0.0,<2.0.0",
-    "codecraftai-restclient-vsphere>=1.0.0,<2.0.0",
+    "codecraftai-restclient-vsphere>=1.4.0,<2.0.0",
     "codecraftai-restclient-coreweave>=1.0.0,<2.0.0",
     "codecraftai-restclient-lambdalabs>=1.0.0,<2.0.0",
     "codecraftai-restclient-crusoe>=1.3.0,<2.0.0",
     "codecraftai-restclient-nebius>=1.0.0,<2.0.0",
     "codecraftai-restclient-runpod>=2.0.0,<3.0.0",
     "codecraftai-restclient-oracle>=1.0.0,<2.0.0",
-    "codecraftai-restclient-proxmox>=1.0.0,<2.0.0",
-    "codecraftai-restclient-aws>=1.3.0,<2.0.0",
+    "codecraftai-restclient-proxmox>=1.4.0,<2.0.0",
+    "codecraftai-restclient-aws>=1.4.0,<2.0.0",
     "codecraftai-restclient-azure>=1.4.0,<2.0.0",
     "codecraftai-restclient-digitalocean>=1.0.0,<2.0.0",
     "codecraftai-restclient-google>=1.3.0,<2.0.0",
@@ -56,10 +56,10 @@ dependencies = [
 # ``codecraftai-provisioning[hypervisors]``, or ``poetry install --all-extras``
 # in a checkout.
 hypervisors = [
-    "codecraftai-interop-kubernetes>=1.0.0,<2.0.0",
-    "codecraftai-interop-libvirt>=1.0.0,<2.0.0",
-    "codecraftai-interop-xen>=1.0.0,<2.0.0",
-    "codecraftai-interop-hyperv>=1.0.0,<2.0.0",
+    "codecraftai-interop-kubernetes>=1.4.0,<2.0.0",
+    "codecraftai-interop-libvirt>=1.4.0,<2.0.0",
+    "codecraftai-interop-xen>=1.4.0,<2.0.0",
+    "codecraftai-interop-hyperv>=1.4.0,<2.0.0",
 ]
 
 [project.urls]

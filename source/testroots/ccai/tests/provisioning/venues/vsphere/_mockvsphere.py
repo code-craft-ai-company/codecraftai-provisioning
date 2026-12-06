@@ -93,6 +93,12 @@ class MockVSphereOps:
         self.calls: List[str] = []
         self._next_id: int = 0
 
+        # Run-ownership tagging: tag_id -> run id (tag name), and
+        # tag_id -> attached VM ids.  vCenter drops a VM's associations
+        # when the VM is deleted, and a tag's when the tag is deleted.
+        self.run_tags: Dict[str, str] = {}
+        self.tag_attachments: Dict[str, List[str]] = {}
+
         if port_group_names is None:
             port_group_names = ["pg-a"]
         for pg_name in port_group_names:
@@ -291,6 +297,9 @@ class MockVSphereOps:
         for name, info in list(self.vms.items()):
             if info["vm_id"] == vm_id:
                 del self.vms[name]
+        for attached in self.tag_attachments.values():
+            if vm_id in attached:
+                attached.remove(vm_id)
         return
 
     def power(self, *, vm_id: str, action: str, aspects: Any
@@ -352,7 +361,116 @@ class MockVSphereOps:
         rtnval = {"resource_id": vm_id}
         return rtnval
 
+    # -- Tagging (run ownership) --------------------------------------
+
+    def ensure_run_tag(self, *, run_id: str, aspects: Any) -> str:
+        """
+            Return the run's tag id, creating the tag when absent.
+
+            :param run_id: Run identifier (tag name).
+            :param aspects: Behaviour controls.
+
+            :returns: The tag id.
+        """
+        self.calls.append("ensure_run_tag:{}".format(run_id))
+        found = self._run_tag_id(run_id=run_id)
+        if found is None:
+            found = self._alloc_id(prefix="urn:tag")
+            self.run_tags[found] = run_id
+            self.tag_attachments[found] = []
+        rtnval = found
+        return rtnval
+
+    def find_run_tag(self, *, run_id: str, aspects: Any) -> Optional[str]:
+        """
+            Look the run's tag up without creating it.
+
+            :param run_id: Run identifier (tag name).
+            :param aspects: Behaviour controls.
+
+            :returns: The tag id or None.
+        """
+        self.calls.append("find_run_tag:{}".format(run_id))
+        rtnval = self._run_tag_id(run_id=run_id)
+        return rtnval
+
+    def attach_run_tag(self, *, tag_id: str, vm_id: str,
+                       aspects: Any) -> None:
+        """
+            Attach a tag to a VM.
+
+            :param tag_id: Tag id.
+            :param vm_id: VM id.
+            :param aspects: Behaviour controls.
+        """
+        self.calls.append("attach_run_tag:{}:{}".format(tag_id, vm_id))
+        attached = self.tag_attachments[tag_id]
+        if vm_id not in attached:
+            attached.append(vm_id)
+        return
+
+    def list_tagged_vm_ids(self, *, tag_id: str, aspects: Any) -> List[str]:
+        """
+            List the VM ids carrying a tag.
+
+            :param tag_id: Tag id.
+            :param aspects: Behaviour controls.
+
+            :returns: The VM ids.
+        """
+        self.calls.append("list_tagged_vm_ids:{}".format(tag_id))
+        rtnval = list(self.tag_attachments.get(tag_id, []))
+        return rtnval
+
+    def delete_tag(self, *, tag_id: str, aspects: Any) -> None:
+        """
+            Delete a tag and its associations.
+
+            :param tag_id: Tag id.
+            :param aspects: Behaviour controls.
+
+            :raises: KeyError when the tag does not exist.
+        """
+        self.calls.append("delete_tag:{}".format(tag_id))
+        del self.run_tags[tag_id]
+        del self.tag_attachments[tag_id]
+        return
+
+    def _run_tag_id(self, *, run_id: str) -> Optional[str]:
+        for tag_id, name in self.run_tags.items():
+            if name == run_id:
+                rtnval: Optional[str] = tag_id
+                return rtnval
+        rtnval = None
+        return rtnval
+
     # -- Test helpers -------------------------------------------------
+
+    def add_untagged_vm(self, *, name: str) -> str:
+        """
+            Put a VM in the mock vCenter that carries no run tag (one
+            created outside the venue, or by a version before run tagging).
+
+            :param name: VM name.
+
+            :returns: The VM id.
+        """
+        vm_id = self._alloc_id(prefix="vm")
+        self.vms[name] = {"vm_id": vm_id, "power_state": "POWERED_ON",
+                          "ip_addresses": []}
+        rtnval = vm_id
+        return rtnval
+
+    def vm_id_of(self, *, name: str) -> str:
+        """
+            Return the id of the VM with a name.
+
+            :param name: VM name.
+
+            :returns: The VM id.
+        """
+        rtnval = self.vms[name]["vm_id"]
+        return rtnval
 
     def customization_for(self, *, vm_id: str) -> Optional[Dict[str, Any]]:
         """

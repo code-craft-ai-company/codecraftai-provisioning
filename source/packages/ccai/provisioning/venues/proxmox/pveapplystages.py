@@ -29,10 +29,6 @@ from ccai.provisioning.venues.proxmox.pvenaming import (
     OWNER_TAG, cidata_iso_name, has_run_id_tag, run_id_tag, run_vm_for,
     vm_name_for
 )
-from ccai.provisioning.venues.proxmox.pverawapi import (
-    delete_volume, get_vm_config, list_iso_volumes, set_vm_firewall_options,
-    update_vm_config, upload_iso, with_property
-)
 from ccai.provisioning.venues.proxmox.pveresolver import PveResolver
 from ccai.provisioning.venues.proxmox.pvetagtranslator import (
     PveTagTranslator
@@ -81,6 +77,45 @@ def instance_bridge(*, spec: ProxmoxSpec, inst: CloudInstance
             rtnval = subnet.network
             return rtnval
     rtnval = inst.subnet
+    return rtnval
+
+
+def seed_iso_volid(*, storage: str, filename: str) -> str:
+    """
+        Return the volume id Proxmox gives an ISO uploaded to a storage.
+
+        :param storage: The storage the ISO is on.
+        :param filename: The ISO file name.
+
+        :returns: The volume id ``<storage>:iso/<filename>``.
+    """
+    rtnval = "{}:iso/{}".format(storage, filename)
+    return rtnval
+
+
+def with_property(*, value: str, key: str, setting: str) -> str:
+    """
+        Set one ``key=value`` entry of a Proxmox property string (``net0``).
+
+        :param value: The property string.
+        :param key: The entry key.
+        :param setting: The entry value.
+
+        :returns: The updated property string.
+    """
+    entries = [part for part in value.split(",") if len(part) > 0]
+    replaced = False
+    out: List[str] = []
+    for entry in entries:
+        name, _, _ = entry.partition("=")
+        if name == key:
+            out.append("{}={}".format(key, setting))
+            replaced = True
+        else:
+            out.append(entry)
+    if replaced is not True:
+        out.append("{}={}".format(key, setting))
+    rtnval = ",".join(out)
     return rtnval
 
 
@@ -482,6 +517,9 @@ class PveApplyStages:
             Upload the VM's NoCloud seed ISO as ``iso`` content and attach
             it as a CD on :data:`CIDATA_SLOT`.
 
+            The upload's import task, when Proxmox starts one, is waited on
+            before the ISO is attached.
+
             :param node: The node hosting the VM.
             :param vmid: The numeric VM identifier.
             :param venue_name: The venue-side VM name.
@@ -493,12 +531,16 @@ class PveApplyStages:
         filename = cidata_iso_name(vm_name=venue_name)
         self.delete_seed_iso(node_name=node, venue_name=venue_name,
                              aspects=aspects)
-        volid = upload_iso(client=self._client, node_name=node,
-                           storage=self._iso_storage, filename=filename,
-                           payload=seed.iso_image, aspects=aspects)
-        update_vm_config(client=self._client, node_name=node, vmid=vmid,
-                         changes={CIDATA_SLOT: "{},media=cdrom".format(volid)},
-                         aspects=aspects)
+        upload_handle = self._client.storage.upload_iso(
+            node_name=node, storage=self._iso_storage, filename=filename,
+            payload=seed.iso_image, aspects=aspects)
+        if upload_handle is not None:
+            upload_handle.wait(aspects=aspects)
+        volid = seed_iso_volid(storage=self._iso_storage, filename=filename)
+        self._client.qemu.update_vm_config(
+            node_name=node, vmid=vmid,
+            changes={CIDATA_SLOT: "{},media=cdrom".format(volid)},
+            aspects=aspects)
         return
 
     def delete_seed_iso(self, *, node_name: str, venue_name: str,
@@ -512,17 +554,22 @@ class PveApplyStages:
 
             :returns: ``True`` when an ISO was deleted.
         """
-        volid = "{}:iso/{}".format(self._iso_storage,
-                                   cidata_iso_name(vm_name=venue_name))
-        present = list_iso_volumes(client=self._client, node_name=node_name,
-                                   storage=self._iso_storage,
-                                   aspects=aspects)
+        volid = seed_iso_volid(storage=self._iso_storage,
+                               filename=cidata_iso_name(vm_name=venue_name))
+        # The storage is listed first: delete_volume raises for a volume
+        # that is already gone.
+        volumes = self._client.storage.list_storage_content(
+            node_name=node_name, storage=self._iso_storage, content="iso",
+            aspects=aspects)
+        present = [volume.volid for volume in volumes]
         if volid not in present:
             rtnval = False
             return rtnval
-        delete_volume(client=self._client, node_name=node_name,
-                      storage=self._iso_storage, volid=volid,
-                      aspects=aspects)
+        delete_handle = self._client.storage.delete_volume(
+            node_name=node_name, storage=self._iso_storage, volid=volid,
+            aspects=aspects)
+        if delete_handle is not None:
+            delete_handle.wait(aspects=aspects)
         rtnval = True
         return rtnval
 
@@ -570,8 +617,8 @@ class PveApplyStages:
         bridge = instance_bridge(spec=spec, inst=inst)
         if bridge is None and firewall is not True:
             return
-        config = get_vm_config(client=self._client, node_name=node,
-                               vmid=vmid, aspects=aspects)
+        config = self._client.qemu.get_vm_config(node_name=node, vmid=vmid,
+                                                 aspects=aspects)
         current = str(config.get("net0", "virtio"))
         desired = current
         if bridge is not None:
@@ -581,8 +628,9 @@ class PveApplyStages:
             desired = with_property(value=desired, key="firewall",
                                     setting="1")
         if desired != current or "net0" not in config:
-            update_vm_config(client=self._client, node_name=node, vmid=vmid,
-                             changes={"net0": desired}, aspects=aspects)
+            self._client.qemu.update_vm_config(node_name=node, vmid=vmid,
+                                               changes={"net0": desired},
+                                               aspects=aspects)
         return
 
     def _apply_disks(self, *, spec: ProxmoxSpec, inst: CloudInstance,
@@ -659,8 +707,10 @@ class PveApplyStages:
 
         options = {"enable": 1, "policy_in": "DROP",
                    "policy_out": "DROP" if has_egress else "ACCEPT"}
-        set_vm_firewall_options(client=self._client, node_name=node,
-                                vmid=vmid, options=options, aspects=aspects)
+        self._client.firewall.set_vm_firewall_options(node_name=node,
+                                                      vmid=vmid,
+                                                      options=options,
+                                                      aspects=aspects)
         rtnval = True
         return rtnval
 

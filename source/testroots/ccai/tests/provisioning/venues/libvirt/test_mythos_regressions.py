@@ -12,12 +12,16 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import inspect
 import tempfile
 
 from typing import Any, List
 
 from ccai import testbase
+from ccai.errors.exceptions import SkipError
 
+from ccai.interop.libvirt.apigroups.volumesgroup import VolumesGroup
+from ccai.interop.libvirt.model.libvirtvolume import LibvirtVolume
 from ccai.provisioning.aspects.provisioningaspects import (
     ProvisioningAspects
 )
@@ -29,7 +33,9 @@ from ccai.provisioning.venues.libvirt.libvirtcloudprovisioner import (
 from ccai.provisioning.venues.libvirt.libvirtspec import LibvirtSpec
 from ccai.provisioning.venues.libvirt.lvapplystages import LvApplyResult
 from ccai.provisioning.venues.libvirt.lverrors import LvValidationError
-from ccai.provisioning.venues.libvirt.lvnaming import resource_name_for
+from ccai.provisioning.venues.libvirt.lvnaming import (
+    resource_name_for, seed_volume_name_for
+)
 
 from ccai.tests.provisioning.venues.libvirt._mockclient import (
     MockLibvirtClient
@@ -115,21 +121,129 @@ def _no_upload_client() -> MockLibvirtClient:
     return client
 
 
-def test_myt084_seed_without_upload_route_fails_validate():
+def _plant_volume(*, client: MockLibvirtClient, pool_name: str, name: str,
+                  capacity_bytes: int) -> None:
     """
-        MYT-084 (D42): with no volume-upload route in the client, a spec
-        whose instance needs a cloud-init seed fails validate and apply
-        creates nothing, instead of attaching an empty seed volume.
+        Put a raw volume into the mock pool, as an earlier attempt left it.
+    """
+    pool = client.volumes_state.setdefault(pool_name, {})
+    pool[name] = LibvirtVolume(
+        name=name, pool_name=pool_name,
+        path="/var/lib/libvirt/{}/{}".format(pool_name, name),
+        capacity_bytes=capacity_bytes, allocation_bytes=0,
+        volume_format="raw")
+    return
+
+
+def test_myt084_seed_without_upload_volume_fails_validate():
+    """
+        MYT-084: a client without ``volumes.upload_volume`` (older than
+        interop-libvirt 1.4.0) is refused at validate for an instance that
+        needs a seed, naming the missing method and the release that has
+        it.
     """
     with tempfile.TemporaryDirectory() as tmp:
-        client = _no_upload_client()
+        prov = _provisioner(spec=basic_spec(), client=_no_upload_client(),
+                            output_root=tmp)
+        with testbase.raises(LvValidationError) as caught:
+            prov.validate(aspects=_aspects())
+    message = str(caught.exception)
+    assert "node" in message
+    assert "volumes.upload_volume" in message
+    assert "codecraftai-interop-libvirt 1.4.0" in message
+    return
+
+
+def test_myt084_seed_validates_with_upload_volume():
+    """
+        MYT-084: with ``volumes.upload_volume`` available, an instance that
+        needs a seed is no longer refused at validate.
+    """
+    with tempfile.TemporaryDirectory() as tmp:
+        prov = _provisioner(spec=basic_spec(), client=_seeded_client(),
+                            output_root=tmp)
+        result = prov.validate(aspects=_aspects())
+    assert result.ok is True
+    return
+
+
+def test_myt084_upload_call_matches_interop_libvirt():
+    """
+        MYT-084: the keyword-only parameters the venue passes exist on the
+        real interop-libvirt VolumesGroup.upload_volume.
+    """
+    params = inspect.signature(VolumesGroup.upload_volume).parameters
+    for name in ("pool_name", "name", "content", "aspects"):
+        assert name in params, name
+        assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+    return
+
+
+def test_myt084_leftover_smaller_seed_is_replaced_before_upload():
+    """
+        MYT-084: a seed volume of this run left by an earlier attempt and
+        smaller than the new image (which upload_volume would refuse) is
+        deleted and created again at the image's size, then uploaded.
+    """
+    seed_name = seed_volume_name_for(instance_spec_name="node",
+                                     run_id="testrun01")
+    with tempfile.TemporaryDirectory() as tmp:
+        client = _seeded_client()
+        _plant_volume(client=client, pool_name="cidata", name=seed_name,
+                      capacity_bytes=1)
         prov = _provisioner(spec=basic_spec(), client=client,
                             output_root=tmp)
-        with testbase.raises(LvValidationError):
-            prov.validate(aspects=_aspects())
-        with testbase.raises(LvValidationError):
-            prov.apply(aspects=_aspects())
-        assert client.networks.list_networks(aspects=None) == []
+        prov.apply(aspects=_aspects())
+    image = client.uploaded[("cidata", seed_name)]
+    assert image[16 * 2048 + 1:16 * 2048 + 6] == b"CD001"
+    assert client.volumes_state["cidata"][seed_name].capacity_bytes == len(
+        image)
+    return
+
+
+def test_myt084_other_runs_seed_volume_is_untouched():
+    """
+        MYT-084: only this run's seed name is replaced; another run's seed
+        for the same instance name stays as it was and gets no upload.
+    """
+    other_name = seed_volume_name_for(instance_spec_name="node",
+                                      run_id="otherrun99")
+    with tempfile.TemporaryDirectory() as tmp:
+        client = _seeded_client()
+        _plant_volume(client=client, pool_name="cidata", name=other_name,
+                      capacity_bytes=1)
+        prov = _provisioner(spec=basic_spec(), client=client,
+                            output_root=tmp)
+        prov.apply(aspects=_aspects())
+    assert client.volumes_state["cidata"][other_name].capacity_bytes == 1
+    assert ("cidata", other_name) not in client.uploaded
+    return
+
+
+def test_myt084_recreated_domain_gets_a_fresh_seed():
+    """
+        MYT-084: when a drifted domain is recreated, its existing seed
+        volume is replaced at the new image's size and uploaded again.
+    """
+    seed_name = seed_volume_name_for(instance_spec_name="node",
+                                     run_id="testrun01")
+    with tempfile.TemporaryDirectory() as tmp:
+        client = _seeded_client()
+        _provisioner(spec=basic_spec(), client=client,
+                     output_root=tmp).apply(aspects=_aspects())
+        # Shrink the stored seed so a reuse would be refused by upload.
+        client.volumes_state["cidata"][seed_name].capacity_bytes = 1
+        client.uploaded.clear()
+        resized = LibvirtSpec(networks=[make_network()],
+                              keypairs=[make_keypair()],
+                              instances=[make_instance(size="large")])
+        result = _provisioner(spec=resized, client=client,
+                              output_root=tmp).apply(
+            aspects=_aspects(confirm=True))
+    assert [r.name for r in result.updated] == ["node"]
+    image = client.uploaded[("cidata", seed_name)]
+    assert client.volumes_state["cidata"][seed_name].capacity_bytes == len(
+        image)
     return
 
 
@@ -329,3 +443,14 @@ def test_myt086_legacy_named_run_is_still_found():
         assert client.domains.list_domains(aspects=None) == []
         assert client.networks.list_networks(aspects=None) == []
     return
+
+
+def test_myt084_real_host_seed_upload_and_reapply():
+    """
+        MYT-084 on a real libvirt host (dir pool): the seed ISO uploaded by
+        upload_volume boots cloud-init, and a re-apply after a failed
+        define replaces the leftover seed volume.
+    """
+    raise SkipError("Needs a real libvirt host with a dir-type cloud-init "
+                    "pool; the unit suite covers the upload and the seed "
+                    "replacement with a mock client.")

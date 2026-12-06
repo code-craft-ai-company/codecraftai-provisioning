@@ -44,6 +44,26 @@ read-before-create `apply`; re-planning an applied spec yields only SKIPs.
 `inventory` persists a snapshot under
 `.output/provisioning/<runid>/coreweave-inventory.json`.
 
+### Sunk sub-mode
+
+`sub_mode="sunk"` is refused at `validate` and `apply` for now: the
+`CwSunkRenderer` bundle is not runnable (the `sunk-mysql` StatefulSet has no
+MySQL root-password setting) and the spec's jobs are not submitted to Slurm.
+
+The apply path is written but dormant behind that refusal: each rendered
+manifest is translated to its typed spec (`StatefulSetSpec`,
+`DeploymentSpec`, `DaemonSetSpec`, needs
+`codecraftai-interop-kubernetes>=1.4.0`) and applied with the run-id label.
+Compared with the rendered manifest, the container is named after the
+resource, the pod selector is the interop's `ccai/managed` +
+`ccai/spec-name` labels, and annotations are not applied (the only one,
+`codecraftai-sunk-workloads`, is read by nothing).
+
+`destroy` deletes a Sunk object (`sunk-mysql`, `sunk-slurmctld`,
+`sunk-slurmd`) only when it carries this run's run-id label, and
+`inventory` lists the run's StatefulSets and DaemonSets as well as its Jobs,
+Deployments and Services.
+
 ## See also
 
 - [cloud-resource-model](../../../../../../specs/cloud-resource-model/design.md)

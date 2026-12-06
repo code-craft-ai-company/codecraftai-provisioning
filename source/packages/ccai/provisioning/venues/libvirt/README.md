@@ -30,6 +30,18 @@ The provisioner implements the five-verb `CloudProvisioner` lifecycle:
 | Tags + run id | XML `<metadata>` block under the ccai namespace |
 | `CloudObjectBucket` / `CloudLoadBalancer` / `CloudDnsRecord` | unsupported — validate-error |
 
+## Cloud-init seed
+
+The NoCloud seed ISO is built in-process and uploaded into a raw volume
+`<instance>-<run-token>-seed.iso` in the cloud-init pool with
+`volumes.upload_volume` (codecraftai-interop-libvirt 1.4.0 or later;
+validate refuses an older client for an instance that needs a seed). A seed
+volume of the same run left by an earlier attempt, or by a domain being
+recreated, is deleted and created again at the new image's size. The upload
+stages the image in base64 chunks on the virsh host; with a remote SSH
+runner a chunk can briefly show in that host's process list, while a local
+runner with a `qemu+ssh://` URI keeps them off it.
+
 ## Run-id metadata
 
 libvirt has no native tags. The provisioner embeds the run id and the

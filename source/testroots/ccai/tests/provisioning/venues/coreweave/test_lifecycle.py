@@ -472,9 +472,9 @@ class _SpecStub:
         A minimal typed-spec stand-in carrying ``name`` and ``labels``.
     """
 
-    def __init__(self, *, name: str) -> None:
+    def __init__(self, *, name: str, labels: Any = None) -> None:
         self.name = name
-        self.labels = {}
+        self.labels = dict(labels) if labels is not None else {}
         return
 
 
@@ -482,7 +482,8 @@ def test_destroy_sunk_tears_down_the_bundle():
     """
         Regression for PV-H6: a ``sub_mode='sunk'`` destroy tears down every
         manifest in the rendered Sunk bundle through the Kubernetes
-        primitives, leaving the cluster clean.
+        primitives, leaving the cluster clean. The seeded objects carry this
+        run's run-id label: destroy deletes only those (MYT-077, D49).
     """
     kube = MockKubernetesClient()
     spec = make_spec(jobs=[make_gpu_job()], sub_mode="sunk")
@@ -502,9 +503,12 @@ def test_destroy_sunk_tears_down_the_bundle():
         kind = manifest["kind"]
         name = manifest["metadata"]["name"]
         primitive = {"StatefulSet": kube.statefulsets,
-                     "Deployment": kube.deployments}.get(kind, None)
+                     "Deployment": kube.deployments,
+                     "DaemonSet": kube.daemonsets}.get(kind, None)
         if primitive is not None:
-            primitive.apply(spec=_SpecStub(name=name), namespace="default")
+            primitive.apply(spec=_SpecStub(
+                name=name, labels={RUN_ID_LABEL: spec.run_id}),
+                namespace="default")
             seeded.append((primitive, name))
     assert len(seeded) > 0
 

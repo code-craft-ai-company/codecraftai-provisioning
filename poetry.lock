@@ -545,15 +545,15 @@ rpyc = ">=6.0.1,<7.0.0"
 
 [[package]]
 name = "codecraftai-interop-hyperv"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - Hyper-V interop client"
 optional = true
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 markers = "extra == \"hypervisors\""
 files = [
-    {file = "codecraftai_interop_hyperv-1.3.0-py3-none-any.whl", hash = "sha256:66c1cdd94b7dba3dae17d65b8a9f0ad47afd7a7e10556d74f5a302f2dc3eacf3"},
-    {file = "codecraftai_interop_hyperv-1.3.0.tar.gz", hash = "sha256:0ffc2df6af6173603365e123027aaedf564fd59fbc9a7567131735dbe420374d"},
+    {file = "codecraftai_interop_hyperv-1.4.0-py3-none-any.whl", hash = "sha256:4e8d5be3990fdd062b3e372b9b1f50fb23ea5e06c0e06d10ae7c609ee9381a3c"},
+    {file = "codecraftai_interop_hyperv-1.4.0.tar.gz", hash = "sha256:acd733da1412a146082a643f081c1f9d513a8e93bff46ca24a1c1b57412440b8"},
 ]
 
 [package.dependencies]
@@ -561,15 +561,15 @@ codecraftai-foundations = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-interop-kubernetes"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - Kubernetes interop client"
 optional = true
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 markers = "extra == \"hypervisors\""
 files = [
-    {file = "codecraftai_interop_kubernetes-1.3.0-py3-none-any.whl", hash = "sha256:e593e4b7be725d8a096ff87f864f223c6db6c3ad6540ab435ed12512175c9a6d"},
-    {file = "codecraftai_interop_kubernetes-1.3.0.tar.gz", hash = "sha256:69458c2eeb99c5618fd4093beff4aec3d3e8ac5e5ad04a73ea16e63498366ab5"},
+    {file = "codecraftai_interop_kubernetes-1.4.0-py3-none-any.whl", hash = "sha256:b7f0285d2a4c7628966ad89ae4bc1bbc4558b0c95ce31b5bcc459276ed99eba9"},
+    {file = "codecraftai_interop_kubernetes-1.4.0.tar.gz", hash = "sha256:297183730241ae16d730e4f3ba85660ec4fecc0aa053d0e591880a7aad90436b"},
 ]
 
 [package.dependencies]
@@ -579,15 +579,15 @@ PyYAML = ">=6.0"
 
 [[package]]
 name = "codecraftai-interop-libvirt"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - libvirt/KVM interop client"
 optional = true
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 markers = "extra == \"hypervisors\""
 files = [
-    {file = "codecraftai_interop_libvirt-1.3.0-py3-none-any.whl", hash = "sha256:a22120de3a81f383fb8d520b9c70ecb631a3f966a49c614dda17223a5e5e511c"},
-    {file = "codecraftai_interop_libvirt-1.3.0.tar.gz", hash = "sha256:0b9f29364d196077cd7f1c55200810487bb5de2835918ef7d4946227c1b38efa"},
+    {file = "codecraftai_interop_libvirt-1.4.0-py3-none-any.whl", hash = "sha256:50e534888e801220f9af0805361a636e0ec8c242034cfa06d8b919cddee9271e"},
+    {file = "codecraftai_interop_libvirt-1.4.0.tar.gz", hash = "sha256:1c33a1dbb91170a6e0c515da4d5e89df4fa189972dc03050a752dff5aa7fece1"},
 ]
 
 [package.dependencies]
@@ -595,15 +595,15 @@ codecraftai-foundations = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-interop-xen"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - XCP-ng/XenServer interop client"
 optional = true
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 markers = "extra == \"hypervisors\""
 files = [
-    {file = "codecraftai_interop_xen-1.3.0-py3-none-any.whl", hash = "sha256:202e2f3f929ec097027e387cd96317fe7cdf5665e9f69ef0b522959c719b6a73"},
-    {file = "codecraftai_interop_xen-1.3.0.tar.gz", hash = "sha256:b5ec8e75dd1d9d002984eb57caf7dbad51b8e77450f4cabf3e9c499e8d0bdd7b"},
+    {file = "codecraftai_interop_xen-1.4.0-py3-none-any.whl", hash = "sha256:bf610ed5421b721824a129237aeef490fc8b2355cf7f1389b3b26ad8449c3fc9"},
+    {file = "codecraftai_interop_xen-1.4.0.tar.gz", hash = "sha256:9bcdea8c8d2e8c7b8f0091557a6ec956b7c86446bf965cb8b5f400980a85b7bb"},
 ]
 
 [package.dependencies]
@@ -653,14 +653,14 @@ codecraftai-foundations = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-restclient-aws"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - AWS REST client"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_restclient_aws-1.3.0-py3-none-any.whl", hash = "sha256:159060be052ea5c95cc31b9e2b1420bacac8b818534a4389f0c805f23ec5df75"},
-    {file = "codecraftai_restclient_aws-1.3.0.tar.gz", hash = "sha256:47d69a20a61b524649d58786d04c9e920489eca4e7dc1e312ef3c7fd0c377f74"},
+    {file = "codecraftai_restclient_aws-1.4.0-py3-none-any.whl", hash = "sha256:fc6184cdb971d1fa79a8907a1f1e65e1996da7948bcdb03ef9537c856be6b762"},
+    {file = "codecraftai_restclient_aws-1.4.0.tar.gz", hash = "sha256:0d7a9a179446a078928f376d4b949cee274be08b65c8983f0d7843d1a48a4d9c"},
 ]
 
 [package.dependencies]
@@ -909,14 +909,14 @@ requests = ">=2.32.4,<3.0.0"
 
 [[package]]
 name = "codecraftai-restclient-proxmox"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - Proxmox VE REST client"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_restclient_proxmox-1.3.0-py3-none-any.whl", hash = "sha256:fdd72764c1f00b05fa212ed65a275bd6809c783997c297274205fa5336bdec9c"},
-    {file = "codecraftai_restclient_proxmox-1.3.0.tar.gz", hash = "sha256:a9ae63c4526924cd035125a64d6d64c7f144d09fd88d764e7f7eb1acb8ffa0ac"},
+    {file = "codecraftai_restclient_proxmox-1.4.0-py3-none-any.whl", hash = "sha256:3be308615b6cf53f02c141e3bede7beca30b0a435aaca4399b072af9b4d24fea"},
+    {file = "codecraftai_restclient_proxmox-1.4.0.tar.gz", hash = "sha256:1b612f65bbacf3e71031288e5c6d5cc80664bd0067dfb76219fc037936853a9c"},
 ]
 
 [package.dependencies]
@@ -944,14 +944,14 @@ requests = ">=2.32.4,<3.0.0"
 
 [[package]]
 name = "codecraftai-restclient-vsphere"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - vSphere REST Client Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_restclient_vsphere-1.3.0-py3-none-any.whl", hash = "sha256:6ef5ae522b1d984a7b03992b9455097254773c72670af5fac78a55d8b06a9cc5"},
-    {file = "codecraftai_restclient_vsphere-1.3.0.tar.gz", hash = "sha256:5b7182b20d2e995280284ea6c07dd865abb87fb92e7f03e908eff686aaefca1d"},
+    {file = "codecraftai_restclient_vsphere-1.4.0-py3-none-any.whl", hash = "sha256:e417029fa8571f66dad9f32e211c98d73d502fd333a97684879025d184fc57e4"},
+    {file = "codecraftai_restclient_vsphere-1.4.0.tar.gz", hash = "sha256:e1031e32e03bb8e0827a3162122fd7e22c0499e70489822f2c08d7e73634b7bb"},
 ]
 
 [package.dependencies]
@@ -1465,4 +1465,4 @@ hypervisors = ["codecraftai-interop-hyperv", "codecraftai-interop-kubernetes", "
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "446126ae12337ab954fb55bd5d46897a62d343f5f0056c53eddf0a00ff0e7f63"
+content-hash = "721878ba512d01efd3613ce670489510d0eb9a99c9b46bef0a84c567deeb3bea"
