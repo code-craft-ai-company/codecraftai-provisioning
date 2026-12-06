@@ -436,8 +436,7 @@ class AwsCloudProvisioner(CloudProvisioner):
                                             vol.attached_to),
                 })
 
-        # Buckets: the composed name must be a valid S3 name (MYT-402) and
-        # versioning must be settable.
+        # Buckets: the composed name must be a valid S3 name (MYT-402).
         run_id = self._aspect_attr(aspects=aspects, name="runid",
                                    default=None)
         for bucket in spec.buckets:
@@ -447,15 +446,6 @@ class AwsCloudProvisioner(CloudProvisioner):
                 if name_error is not None:
                     errors.append({"resource": bucket.name,
                                    "error": name_error})
-            if bucket.versioning is True and \
-                    not self._bucket_mgr.supports_versioning():
-                errors.append({
-                    "resource": bucket.name,
-                    "error": ("S3 bucket versioning is not supported by "
-                              "the installed restclient-aws "
-                              "(PutBucketVersioning); set versioning=False "
-                              "or upgrade."),
-                })
 
         # Tag value length check on every declared resource.
         for entry in _all_tags_of(spec=spec):

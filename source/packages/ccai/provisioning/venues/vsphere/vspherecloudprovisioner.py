@@ -74,6 +74,11 @@ class VSphereCloudProvisioner(CloudProvisioner):
         Every long-running vCenter operation is awaited through the task
         handle's ``wait(aspects=...)`` inside :class:`VSphereOps`, keeping the
         five-verb lifecycle synchronous with respect to ``Aspects``.
+
+        Run ownership is recorded on vCenter (MYT-427): apply attaches the
+        run's tag (category ``codecraftai-run-id``, tag = run id) to every VM
+        it creates, and destroy / inventory find the run's VMs by that tag,
+        so both work for a provisioner constructed with ``spec=None``.
     """
 
     VENUE_NAME: str = "vsphere"
@@ -276,9 +281,10 @@ class VSphereCloudProvisioner(CloudProvisioner):
         """
             Apply the spec idempotently.
 
-            Stages: pre-provisioned port-group resolution -> Content
-            Library / template image resolution -> VM clone-or-create ->
-            disk attach -> guest customisation -> power-on.
+            Stages: pre-provisioned port-group resolution -> run tag
+            ensure -> Content Library / template image resolution -> VM
+            clone-or-create -> run tag attach -> disk attach -> guest
+            customisation -> power-on.
 
             :param aspects: ProvisioningAspects.
 
@@ -337,6 +343,9 @@ class VSphereCloudProvisioner(CloudProvisioner):
         """
             Tear down every owned resource in reverse dependency order.
 
+            The run's VMs are those carrying the run tag, so this works with
+            ``spec=None``; with no run tag there is nothing to delete.
+
             :param aspects: ProvisioningAspects.
         """
         effective_aspects = self._effective_aspects(aspects=aspects)
@@ -355,7 +364,8 @@ class VSphereCloudProvisioner(CloudProvisioner):
 
     def inventory(self, *, aspects: Any = None) -> List[ProvisionedResource]:
         """
-            Enumerate the VMs owned by the run.
+            Enumerate the VMs owned by the run (the VMs carrying its tag;
+            works with ``spec=None``).
 
             :param aspects: ProvisioningAspects.
 

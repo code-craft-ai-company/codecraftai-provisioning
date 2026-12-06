@@ -238,7 +238,9 @@ class LibvirtCloudProvisioner(CloudProvisioner):
                             errors: List[Dict[str, Any]]) -> None:
         """
             Append errors for bootstrap the venue cannot deliver: a
-            cloud-init seed without a volume-upload route (MYT-084, D42),
+            cloud-init seed with a client that has no
+            ``volumes.upload_volume`` (older than interop-libvirt 1.4.0,
+            MYT-084),
             vpn joins without a control plane (MYT-081), Twingate joins and
             REACQUIRE preemption (D42 P4).
 
@@ -252,9 +254,11 @@ class LibvirtCloudProvisioner(CloudProvisioner):
                 resource=name, venue_name=self.VENUE_NAME,
                 feature="A cloud-init seed (SSH keys, vpn_join, Python "
                         "environments or a user-data script)",
-                hint="The seed ISO is built locally and must be uploaded "
-                     "into the cloud-init pool; codecraftai-interop-libvirt "
-                     "offers no volume upload yet (upstream follow-up)."))
+                hint="The seed ISO is built locally and uploaded into the "
+                     "cloud-init pool with client.volumes.upload_volume, "
+                     "which this libvirt client does not offer; "
+                     "codecraftai-interop-libvirt 1.4.0 or later is "
+                     "required."))
         for instance in spec.instances:
             if instance.vpn_join is not None \
                     and self._vpn_control_plane is None:
@@ -382,18 +386,8 @@ class LibvirtCloudProvisioner(CloudProvisioner):
                 err_msg = os.linesep.join(err_msg_lines)
                 raise ConfirmationRequiredError(err_msg)
 
-        # Refuse before creating anything: a missing base image (MYT-421)
-        # or a seed the client cannot deliver (MYT-084).
+        # Refuse before creating anything: a missing base image (MYT-421).
         self._apply_stages.check_base_images(spec=self._spec, aspects=aspects)
-        undeliverable = self._apply_stages.check_seed_route(spec=self._spec)
-        if len(undeliverable) > 0:
-            err_msg_lines = ["libvirt cannot deliver the cloud-init seed "
-                             "these instances need (no volume upload in "
-                             "the libvirt client); nothing was created."]
-            err_msg_lines.append("INSTANCES: {}".format(
-                ", ".join(undeliverable)))
-            err_msg = os.linesep.join(err_msg_lines)
-            raise LvValidationError(err_msg)
         authkey_for = mint_vpn_authkeys(
             instances=self._spec.instances,
             vpn_control_plane=self._vpn_control_plane, aspects=aspects)

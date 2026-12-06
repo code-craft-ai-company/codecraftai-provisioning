@@ -607,7 +607,14 @@ class FakeEc2Client:
 
 class FakeS3Client:
     """
-        In-memory S3, bucket level only.
+        In-memory S3: buckets, tags, versioning and object versions.
+
+        Objects are modelled only as far as destroy needs them: each bucket
+        holds a list of versions and delete markers (``Key``, ``VersionId``,
+        ``IsDeleteMarker``).  An unversioned bucket keeps one entry per key
+        with version id ``"null"``, as S3 does.  DeleteBucket refuses a
+        bucket that still holds any entry (``BucketNotEmpty``), so a destroy
+        that forgets to empty a bucket fails here as it would on S3.
     """
 
     def __init__(self) -> None:
@@ -615,7 +622,26 @@ class FakeS3Client:
             Construct a FakeS3Client.
         """
         self.buckets: Dict[str, Dict[str, Any]] = {}
+        self.calls: List[Any] = []
+        self.delete_object_failures: Dict[str, str] = {}
+        self._version_seq = itertools.count(1)
         return
+
+    def _note(self, name: str, kwargs: Dict[str, Any]) -> None:
+        self.calls.append((name, dict(kwargs)))
+        return
+
+    def named(self, name: str) -> List[Dict[str, Any]]:
+        rtnval = [kw for call, kw in self.calls if call == name]
+        return rtnval
+
+    def _bucket(self, Bucket: str) -> Dict[str, Any]:
+        entry = self.buckets.get(Bucket, None)
+        if entry is None:
+            raise ClientError(
+                "The bucket does not exist. BUCKET: {}".format(Bucket),
+                code="NoSuchBucket", status=404, detail="Not Found")
+        return entry
 
     def head_bucket(self, *, Bucket: str, **kwargs: Any) -> Dict[str, Any]:
         if Bucket not in self.buckets:
@@ -634,12 +660,20 @@ class FakeS3Client:
             location = CreateBucketConfiguration.get("LocationConstraint", "")
 
         self.buckets[Bucket] = {"Name": Bucket, "Location": location,
-                                "TagSet": []}
+                                "TagSet": [], "Versioning": "",
+                                "Objects": []}
         rtnval = {"Location": "/{}".format(Bucket)}
         return rtnval
 
     def delete_bucket(self, *, Bucket: str,
                       **kwargs: Any) -> Dict[str, Any]:
+        self._note("delete_bucket", dict(kwargs, Bucket=Bucket))
+        entry = self.buckets.get(Bucket, None)
+        if entry is not None and len(entry.get("Objects", [])) > 0:
+            raise ClientError(
+                "The bucket you tried to delete is not empty. "
+                "BUCKET: {}".format(Bucket),
+                code="BucketNotEmpty", status=409, detail="Conflict")
         self.buckets.pop(Bucket, None)
         return {"ResponseMetadata": {"HTTPStatusCode": 204}}
 
@@ -674,6 +708,113 @@ class FakeS3Client:
         if entry is not None:
             entry["TagSet"] = list((Tagging or {}).get("TagSet", []) or [])
         return {"ResponseMetadata": {"HTTPStatusCode": 204}}
+
+    def put_bucket_versioning(self, *, Bucket: str,
+                              VersioningConfiguration: Dict[str, Any],
+                              **kwargs: Any) -> Dict[str, Any]:
+        self._note("put_bucket_versioning",
+                   dict(kwargs, Bucket=Bucket,
+                        VersioningConfiguration=VersioningConfiguration))
+        entry = self._bucket(Bucket)
+        entry["Versioning"] = VersioningConfiguration["Status"]
+        return {"ResponseMetadata": {"HTTPStatusCode": 200}}
+
+    def get_bucket_versioning(self, *, Bucket: str,
+                              **kwargs: Any) -> Dict[str, Any]:
+        entry = self._bucket(Bucket)
+        rtnval: Dict[str, Any] = {}
+        if len(entry["Versioning"]) > 0:
+            rtnval["Status"] = entry["Versioning"]
+        return rtnval
+
+    def put_object(self, *, Bucket: str, Key: str,
+                   **kwargs: Any) -> Dict[str, Any]:
+        """
+            Test seam: store an object (a new version when versioned).
+        """
+        entry = self._bucket(Bucket)
+        objects = entry["Objects"]
+        if entry["Versioning"] == "Enabled":
+            version_id = "v{}".format(next(self._version_seq))
+        else:
+            version_id = "null"
+            objects[:] = [obj for obj in objects
+                          if not (obj["Key"] == Key
+                                  and obj["VersionId"] == "null")]
+        objects.append({"Key": Key, "VersionId": version_id,
+                        "IsDeleteMarker": False})
+        rtnval = {"VersionId": version_id}
+        return rtnval
+
+    def delete_object(self, *, Bucket: str, Key: str,
+                      **kwargs: Any) -> Dict[str, Any]:
+        """
+            Test seam: delete by key only (a delete marker when versioned).
+        """
+        entry = self._bucket(Bucket)
+        objects = entry["Objects"]
+        if entry["Versioning"] == "Enabled":
+            version_id = "m{}".format(next(self._version_seq))
+            objects.append({"Key": Key, "VersionId": version_id,
+                            "IsDeleteMarker": True})
+            rtnval = {"DeleteMarker": True, "VersionId": version_id}
+            return rtnval
+        objects[:] = [obj for obj in objects if obj["Key"] != Key]
+        rtnval = {}
+        return rtnval
+
+    def list_object_versions(self, *, Bucket: str,
+                             **kwargs: Any) -> Dict[str, Any]:
+        self._note("list_object_versions", dict(kwargs, Bucket=Bucket))
+        entry = self._bucket(Bucket)
+        versions = [{"Key": obj["Key"], "VersionId": obj["VersionId"],
+                     "IsLatest": False}
+                    for obj in entry["Objects"]
+                    if obj["IsDeleteMarker"] is False]
+        markers = [{"Key": obj["Key"], "VersionId": obj["VersionId"],
+                    "IsLatest": False}
+                   for obj in entry["Objects"]
+                   if obj["IsDeleteMarker"] is True]
+        rtnval = {"Name": Bucket, "Prefix": "", "Versions": versions,
+                  "DeleteMarkers": markers, "IsTruncated": False}
+        return rtnval
+
+    def delete_objects(self, *, Bucket: str, Delete: Dict[str, Any],
+                       **kwargs: Any) -> Dict[str, Any]:
+        """
+            Delete key/version pairs.  A key listed in
+            ``delete_object_failures`` (key -> S3 error code) is left in
+            place, and, after every other key was deleted, raised as
+            restclient-aws 1.4.0 does (``DeleteObjectsError``).
+        """
+        self._note("delete_objects",
+                   dict(kwargs, Bucket=Bucket, Delete=Delete))
+        entry = self._bucket(Bucket)
+        failed: List[Dict[str, Any]] = []
+        deleted: List[Dict[str, Any]] = []
+        for item in Delete.get("Objects", []):
+            key = item["Key"]
+            version_id = item.get("VersionId", None)
+            code = self.delete_object_failures.get(key, None)
+            if code is not None:
+                failed.append({"Key": key, "VersionId": version_id,
+                               "Code": code, "Message": "refused"})
+                continue
+            entry["Objects"][:] = [
+                obj for obj in entry["Objects"]
+                if not (obj["Key"] == key
+                        and (version_id is None
+                             or obj["VersionId"] == version_id))]
+            deleted.append({"Key": key, "VersionId": version_id})
+        if len(failed) > 0:
+            lines = ["S3 did not delete {} object(s).".format(len(failed))]
+            for error in failed:
+                lines.append("KEY: {!r} VERSION: {!r} CODE: {}".format(
+                    error["Key"], error["VersionId"], error["Code"]))
+            raise ClientError("\n".join(lines), code="DeleteObjectsError")
+        quiet = Delete.get("Quiet", True)
+        rtnval = {"Deleted": [] if quiet is True else deleted, "Errors": []}
+        return rtnval
 
 
 class FakeRoute53Client:

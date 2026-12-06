@@ -29,6 +29,13 @@ class VsConflictError(RuntimeError):
     """
 
 
+class VsOwnershipError(RuntimeError):
+    """
+        Raised when the run-ownership tag cannot be attached to a VM the run
+        created (MYT-427); destroy would not find that VM.
+    """
+
+
 class VsCapacityError(RuntimeError):
     """
         Raised when vSphere reports no datastore or host able to satisfy the

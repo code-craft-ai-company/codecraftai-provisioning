@@ -52,6 +52,18 @@ the shared M6 `vpncloudinitrenderer` and folded into the NoCloud
 (Windows).  Destroy de-registers VPN devices through the injected
 `IVPNControlPlane`.
 
+## Bootstrap delivery
+
+For a Linux guest the NoCloud `cidata` ISO is built in-process and written
+to `<iso_root>\<name>-cidata.iso` on the host with `host.write_file`, then
+attached as a DVD drive. For a Windows guest `SetupComplete.cmd` is written
+into the boot VHDX with `vhdx.inject_file` while the VM is still off. Both
+need codecraftai-interop-hyperv 1.4.0 or later; validate refuses an older
+client for an instance that needs them. If delivery fails, the new VM and
+its boot VHDX are removed and the error is raised, so a re-apply creates it
+again. The cidata ISO stays on the host after destroy (the client has no
+host-side delete yet).
+
 ## Live runs
 
 Integration runs are gated by `RUN_LIVE_HYPERV=1` against a homelab

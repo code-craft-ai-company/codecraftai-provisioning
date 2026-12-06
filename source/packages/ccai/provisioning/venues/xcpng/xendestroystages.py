@@ -104,11 +104,10 @@ class XenDestroyStages:
             for it.
 
             XAPI ``VM.destroy`` leaves the VM's VDIs behind.  The run's disks
-            are the cloned root disk (the bootable VBD's VDI) and the data
-            VDIs the run created, recognised by their name_label (current or
-            legacy) or the run's ``name_description``.  A VDI held in an ISO
-            SR (a shared install / tools ISO in a CD drive) is never deleted;
-            neither is any other attached VDI.
+            are the cloned root disk and the data VDIs the run created; see
+            :meth:`_run_vdi_uuids`.  A CD / Floppy VBD's VDI (a shared
+            install / tools ISO) is never deleted; neither is any other
+            attached VDI.
 
             :param vm: The XenVm record to tear down.
             :param run_id: The provisioning run id.
@@ -133,7 +132,21 @@ class XenDestroyStages:
     def _run_vdi_uuids(self, *, vm_uuid: str, run_id: str,
                        spec: Optional[XcpngSpec], aspects: Any) -> List[str]:
         """
-            Return the uuids of the run's VDIs attached to a VM.
+            Return the uuids of the run's VDIs attached to a VM (MYT-604).
+
+            The VBD ``type`` (codecraftai-interop-xen 1.4.0) decides:
+
+            * ``CD`` / ``Floppy``: skipped (an ISO is shared, not cloned);
+            * ``Disk``: the cloned root disk (``bootable`` or userdevice
+              ``"0"``), or a data disk whose VDI carries one of the run's
+              name_labels (current or legacy) or the run's
+              ``name_description``;
+            * any other type: skipped.
+
+            A record without a type (``""``) falls back to the inference
+            used before 1.4.0: a VDI in an ISO SR is skipped, and the disk
+            is the run's when its VBD is bootable or its VDI carries a run
+            label / description.
 
             :param vm_uuid: The VM uuid.
             :param run_id: The provisioning run id.
@@ -144,13 +157,18 @@ class XenDestroyStages:
         """
         vbds = [vbd for vbd in self._client.Vbds.list(vm_uuid=vm_uuid,
                                                      aspects=aspects)
-                if vbd.vdi_uuid is not None and len(vbd.vdi_uuid) > 0]
+                if vbd.vdi_uuid is not None and len(vbd.vdi_uuid) > 0
+                and vbd.type not in ("CD", "Floppy")]
         if len(vbds) == 0:
             rtnval: List[str] = []
             return rtnval
 
-        iso_srs = set(sr.uuid for sr in self._client.Sr.list(aspects=aspects)
-                      if (sr.type or "").lower() == "iso")
+        # Only an untyped record needs the ISO-SR inference.
+        iso_srs = set()
+        if any(vbd.type == "" for vbd in vbds):
+            iso_srs = set(sr.uuid
+                          for sr in self._client.Sr.list(aspects=aspects)
+                          if (sr.type or "").lower() == "iso")
         vdis_by_uuid = dict((vdi.uuid, vdi) for vdi in self._client.Vdi.list(
             aspects=aspects))
 
@@ -166,11 +184,19 @@ class XenDestroyStages:
         out: List[str] = []
         for vbd in vbds:
             vdi = vdis_by_uuid.get(vbd.vdi_uuid, None)
-            if vdi is None or vdi.sr_uuid in iso_srs:
+            if vdi is None:
                 continue
-            is_run_disk = (vbd.bootable is True
-                           or vdi.name_label in run_labels
-                           or vdi.name_description == run_description)
+            carries_run_marker = (vdi.name_label in run_labels
+                                  or vdi.name_description == run_description)
+            if vbd.type == "":
+                if vdi.sr_uuid in iso_srs:
+                    continue
+                is_run_disk = vbd.bootable is True or carries_run_marker
+            else:
+                is_root_disk = (vbd.bootable is True
+                                or vbd.userdevice == "0")
+                is_run_disk = vbd.is_disk and (is_root_disk
+                                               or carries_run_marker)
             if is_run_disk:
                 out.append(vdi.uuid)
         rtnval = out

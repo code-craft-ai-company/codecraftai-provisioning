@@ -24,11 +24,13 @@ from ccai.provisioning.model.cloud.provisionedresource import (
 
 class VsInventory:
     """
-        Enumerates the VMs and distributed port groups a run created.
+        Enumerates the VMs a run created.
 
-        Resources are identified by the run-id naming prefix
-        ``<run-id>-<name>`` applied to created vCenter objects, mirroring the
-        ``codecraftai-run-id`` tag the venue attaches.
+        A run's VMs are the VMs carrying its ownership tag (category
+        ``codecraftai-run-id``, tag = run id; MYT-427), so the inventory
+        works with or without the spec.  Neutral names come from the spec
+        when there is one, otherwise from the ``<run-id>-<name>`` VM name.
+        A VM named like the run's but not carrying the tag is not listed.
     """
 
     def __init__(self, *, ops: Any) -> None:
@@ -43,31 +45,41 @@ class VsInventory:
     def list_run(self, *, spec: Any, run_id: str, aspects: Any
                  ) -> List[ProvisionedResource]:
         """
-            Enumerate run-owned VMs and port groups.
+            Enumerate run-owned VMs.
 
             :param spec: The VSphereSpec (used to map prefixed names back to
-                         neutral names).
+                         neutral names), or None.
             :param run_id: Run identifier.
             :param aspects: Behaviour controls.
 
             :returns: A list of ProvisionedResource entries with observed
-                      IP addresses.
+                      IP addresses (empty when the run tag does not exist).
         """
         out: List[ProvisionedResource] = []
 
-        if spec is None:
+        tag_id = self._ops.find_run_tag(run_id=run_id, aspects=aspects)
+        if tag_id is None:
             rtnval = out
             return rtnval
+        tagged_vm_ids = self._ops.list_tagged_vm_ids(tag_id=tag_id,
+                                                     aspects=aspects)
 
         vm_name_to_neutral: Dict[str, str] = {}
-        for instance in spec.instances:
-            vm_name_to_neutral["{}-{}".format(run_id, instance.name)] = instance.name
-
+        if spec is not None:
+            for instance in spec.instances:
+                vm_name_to_neutral["{}-{}".format(run_id, instance.name)] = \
+                    instance.name
+        prefix = "{}-".format(run_id)
 
         for vm in self._ops.list_vms(aspects=aspects):
             vm_name = getattr(vm, "name", None)
-            if vm_name is None or vm_name not in vm_name_to_neutral:
+            vm_id = getattr(vm, "vm", vm_name)
+            if vm_name is None or vm_id not in tagged_vm_ids:
                 continue
+            neutral_name = vm_name_to_neutral.get(vm_name, None)
+            if neutral_name is None:
+                neutral_name = vm_name[len(prefix):] \
+                    if vm_name.startswith(prefix) else vm_name
             ip_addresses = getattr(vm, "ip_addresses", None)
             attributes: Dict[str, Any] = {
                 "vm_name": vm_name,
@@ -75,8 +87,8 @@ class VsInventory:
                 "ip_addresses": list(ip_addresses) if ip_addresses is not None else [],
             }
             out.append(ProvisionedResource(
-                kind="instance", name=vm_name_to_neutral[vm_name],
-                venue_id=getattr(vm, "vm", vm_name),
+                kind="instance", name=neutral_name,
+                venue_id=vm_id,
                 attributes=attributes,
             ))
 

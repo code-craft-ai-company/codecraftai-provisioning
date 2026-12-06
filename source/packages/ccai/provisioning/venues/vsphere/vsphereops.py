@@ -18,6 +18,11 @@ from typing import Any, Dict, List, Optional
 
 from ccai.credentials.basiccredential import BasicCredential
 from ccai.credentials.vspherecredential import VSphereCredential
+from ccai.provisioning.venues.vsphere.vstagtranslator import RUN_ID_TAG_KEY
+
+
+# The vCenter object type the run-ownership tag is attached to (MYT-427).
+RUN_TAG_OBJECT_TYPE = "VirtualMachine"
 
 
 def basic_credential_from_vsphere(*, credential: VSphereCredential
@@ -207,7 +212,8 @@ class VSphereOps:
 
             :param client: A VSphereClient (or compatible object) exposing
                            the ``Network``, ``Content``, ``Vm``, ``Guest``,
-                           ``Datastore`` and ``Inventory`` api groups.
+                           ``Datastore``, ``Inventory`` and ``Tagging`` api
+                           groups.
         """
         self._client: Any = client
         return
@@ -530,6 +536,104 @@ class VSphereOps:
         )
         rtnval = self._wait(handle=handle, aspects=vaspects)
         return rtnval
+
+    # ------------------------------------------------------------------
+    # Tagging — run ownership (MYT-427)
+    # ------------------------------------------------------------------
+
+    def ensure_run_tag(self, *, run_id: str, aspects: Any) -> str:
+        """
+            Ensure the run-ownership category and the run's tag exist.
+
+            The category ``codecraftai-run-id`` (cardinality ``SINGLE``,
+            attachable to ``VirtualMachine`` only) holds one tag per run,
+            named after the run id.  Both calls are idempotent and tolerate
+            a concurrent create, so re-running apply, or two runs creating
+            the shared category at once, is safe.
+
+            :param run_id: Run identifier (the tag name).
+            :param aspects: Behaviour controls.
+
+            :returns: The run tag's identifier.
+        """
+        vaspects = self._vsphere_aspects(aspects=aspects)
+        category_id = self._client.Tagging.ensure_category(
+            name=RUN_ID_TAG_KEY,
+            description=("Provisioning run that created the object "
+                         "(codecraftai-provisioning)."),
+            cardinality="SINGLE",
+            associable_types=[RUN_TAG_OBJECT_TYPE],
+            aspects=vaspects,
+        )
+        rtnval = self._client.Tagging.ensure_tag(
+            category_id_or_name=category_id, name=run_id,
+            description="VMs created by provisioning run {}".format(run_id),
+            aspects=vaspects,
+        )
+        return rtnval
+
+    def find_run_tag(self, *, run_id: str, aspects: Any) -> Optional[str]:
+        """
+            Look up the run's tag without creating anything.
+
+            :param run_id: Run identifier (the tag name).
+            :param aspects: Behaviour controls.
+
+            :returns: The tag identifier, or None when the category or the
+                tag does not exist (the run tagged nothing).
+        """
+        vaspects = self._vsphere_aspects(aspects=aspects)
+        rtnval = self._client.Tagging.find_tag(
+            category_id_or_name=RUN_ID_TAG_KEY, name=run_id,
+            aspects=vaspects,
+        )
+        return rtnval
+
+    def attach_run_tag(self, *, tag_id: str, vm_id: str,
+                       aspects: Any) -> None:
+        """
+            Attach the run tag to a VM.
+
+            :param tag_id: The run tag's identifier.
+            :param vm_id: VM identifier.
+            :param aspects: Behaviour controls.
+        """
+        vaspects = self._vsphere_aspects(aspects=aspects)
+        self._client.Tagging.attach_tag(
+            tag_id=tag_id, object_type=RUN_TAG_OBJECT_TYPE, object_id=vm_id,
+            aspects=vaspects,
+        )
+        return
+
+    def list_tagged_vm_ids(self, *, tag_id: str, aspects: Any) -> List[str]:
+        """
+            List the ids of the VMs carrying a tag.
+
+            :param tag_id: Tag identifier.
+            :param aspects: Behaviour controls.
+
+            :returns: VM identifiers (objects of other types are left out).
+        """
+        vaspects = self._vsphere_aspects(aspects=aspects)
+        attached = self._client.Tagging.list_attached_objects(
+            tag_id=tag_id, aspects=vaspects,
+        )
+        rtnval: List[str] = []
+        for entry in attached:
+            if entry.get("type", None) == RUN_TAG_OBJECT_TYPE:
+                rtnval.append(entry["id"])
+        return rtnval
+
+    def delete_tag(self, *, tag_id: str, aspects: Any) -> None:
+        """
+            Delete a tag (vCenter drops its associations).
+
+            :param tag_id: Tag identifier.
+            :param aspects: Behaviour controls.
+        """
+        vaspects = self._vsphere_aspects(aspects=aspects)
+        self._client.Tagging.delete_tag(tag_id=tag_id, aspects=vaspects)
+        return
 
     # ------------------------------------------------------------------
     # Internal — task awaiting

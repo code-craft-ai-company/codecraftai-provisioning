@@ -245,8 +245,11 @@ class _MockVbdsGroup:
                 rtnval = vbd
                 return rtnval
         uuid = self._owner.alloc(prefix="vbd")
+        # interop-xen 1.4.0 Vbds.attach returns type "Disk" (what it sends
+        # to VBD.create).
         vbd = XenVbd(uuid=uuid, vm_uuid=spec.vm_uuid, vdi_uuid=spec.vdi_uuid,
-                     userdevice=spec.userdevice, bootable=spec.bootable)
+                     userdevice=spec.userdevice, bootable=spec.bootable,
+                     type="Disk")
         self._owner.vbds[uuid] = vbd
         rtnval = vbd
         return rtnval

@@ -233,8 +233,9 @@ class HypervCloudProvisioner(CloudProvisioner):
         for inst in spec.instances:
             self._validate_instance(instance=inst, errors=errors)
 
-        # MYT-082 (D42): the cidata ISO / SetupComplete.cmd must reach the
-        # host; without a client route the bootstrap cannot be delivered.
+        # MYT-082: the cidata ISO / SetupComplete.cmd reach the host through
+        # host.write_file / vhdx.inject_file; a client without them
+        # (older than interop-hyperv 1.4.0) is refused here.
         errors.extend(self._apply_stages.bootstrap_route_errors(spec=spec))
 
         errors.extend(preemption_policy_errors(
@@ -385,18 +386,6 @@ class HypervCloudProvisioner(CloudProvisioner):
                     "stopped; re-run with aspects.confirm=True to proceed.")
                 err_msg = os.linesep.join(err_msg_lines)
                 raise ConfirmationRequiredError(err_msg)
-
-        # MYT-082: refuse before anything is created when a bootstrap file
-        # cannot be delivered (validate reports the same records).
-        route_errors = self._apply_stages.bootstrap_route_errors(spec=spec)
-        if len(route_errors) > 0:
-            err_msg_lines = ["HypervCloudProvisioner.apply cannot deliver "
-                             "the bootstrap payload."]
-            for entry in route_errors:
-                err_msg_lines.append("    {}: {}".format(entry["resource"],
-                                                         entry["error"]))
-            err_msg = os.linesep.join(err_msg_lines)
-            raise HvValidationError(err_msg)
 
         # MYT-417 (D42 P2): a same-named VM this run does not own is never
         # adopted; refuse before anything is created.

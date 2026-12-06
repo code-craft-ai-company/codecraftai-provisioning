@@ -13,6 +13,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import logging
 import os
 
 from typing import Any, Dict, List, Optional
@@ -21,7 +22,9 @@ from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
 from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
-from ccai.provisioning.venues.vsphere.vserrors import VsValidationError
+from ccai.provisioning.venues.vsphere.vserrors import (
+    VsOwnershipError, VsValidationError
+)
 from ccai.provisioning.venues.vsphere.vsguestcustomrenderer import (
     VsGuestCustomRenderer
 )
@@ -36,13 +39,18 @@ from ccai.provisioning.venues.vsphere.vstagtranslator import (
 )
 
 
+logger = logging.getLogger(__name__)
+
+
 class VsApplyStages:
     """
         Idempotent apply stages for the VSphere venue.
 
         Each stage performs read-before-create against the venue inventory,
-        keyed by the run-id tag; an already-present resource is reused and
-        reported as skipped.
+        keyed by the run-scoped name; an already-present resource is reused
+        and reported as skipped.  Every VM the run creates carries the run's
+        ownership tag (category ``codecraftai-run-id``, tag = run id), which
+        is how destroy and inventory find the run's VMs (MYT-427).
     """
 
     def __init__(self, *, ops: Any, config: VSphereVenueConfig,
@@ -148,6 +156,13 @@ class VsApplyStages:
             VmCreateSpec build), attach extra disks, apply guest
             customisation and power it on.
 
+            Before the first VM, the run-ownership category and the run's tag
+            are ensured; each VM is tagged right after it is created.  A VM
+            that already exists under the run-scoped name is reused but not
+            tagged: if it does not carry the run tag (for example a VM
+            created before run tagging existed) it is reported, and destroy
+            leaves it in place.
+
             :param spec: The VSphereSpec.
             :param run_id: Run identifier.
             :param aspects: Behaviour controls.
@@ -160,6 +175,9 @@ class VsApplyStages:
             :param vpn_records: Output list of VPN device records.
 
             :returns: A mapping ``instance_name -> ProvisionedResource``.
+
+            :raises: :class:`VsOwnershipError` when the run tag cannot be
+                attached to a VM the run just created.
         """
         existing_vms = self._ops.list_vms(aspects=aspects)
         existing_by_name: Dict[str, Any] = {}
@@ -170,12 +188,27 @@ class VsApplyStages:
 
         instance_state: Dict[str, ProvisionedResource] = {}
 
+        run_tag_id: Optional[str] = None
+        tagged_vm_ids: List[str] = []
+        if len(spec.instances) > 0:
+            run_tag_id = self._ops.ensure_run_tag(run_id=run_id,
+                                                  aspects=aspects)
+            tagged_vm_ids = self._ops.list_tagged_vm_ids(tag_id=run_tag_id,
+                                                         aspects=aspects)
+
         for instance in spec.instances:
             vm_name = "{}-{}".format(run_id, instance.name)
 
             if vm_name in existing_by_name:
                 skipped.append(instance.name)
                 existing_vm = existing_by_name[vm_name]
+                existing_id = getattr(existing_vm, "vm", vm_name)
+                if existing_id not in tagged_vm_ids:
+                    logger.warning(
+                        "vSphere VM %s (%s) matches run %s by name but does "
+                        "not carry the run tag; it is reused, not tagged, "
+                        "and destroy will leave it in place.",
+                        vm_name, existing_id, run_id)
                 resource = ProvisionedResource(
                     kind="instance", name=instance.name,
                     venue_id=getattr(existing_vm, "vm", vm_name),
@@ -253,6 +286,10 @@ class VsApplyStages:
                 vm_id = create_payload.get("resource_id", vm_name)
                 provisioned_via = "vm-create-spec"
 
+            self._tag_created_vm(tag_id=run_tag_id, vm_id=vm_id,
+                                 vm_name=vm_name, run_id=run_id,
+                                 aspects=aspects)
+
             # The bootstrap travels as ssh_authorized_keys +
             # run_command_scripts (VmGuestCustomizationSpec has no
             # pre-rendered user-data field).
@@ -296,6 +333,36 @@ class VsApplyStages:
                 })
 
         return instance_state
+
+    def _tag_created_vm(self, *, tag_id: Optional[str], vm_id: str,
+                        vm_name: str, run_id: str, aspects: Any) -> None:
+        """
+            Attach the run tag to a VM the run just created (MYT-427).
+
+            :param tag_id: The run tag's identifier.
+            :param vm_id: The new VM's identifier.
+            :param vm_name: The new VM's name.
+            :param run_id: Run identifier.
+            :param aspects: Behaviour controls.
+
+            :raises: :class:`VsOwnershipError` naming the VM when the tag
+                cannot be attached: the VM exists but destroy would not
+                find it, so apply stops instead of carrying on silently.
+        """
+        try:
+            self._ops.attach_run_tag(tag_id=tag_id, vm_id=vm_id,
+                                     aspects=aspects)
+        except Exception as xcpt:
+            err_msg_lines = ["The vSphere VM was created but the run tag "
+                             "could not be attached to it."]
+            err_msg_lines.append("RUN: {}".format(run_id))
+            err_msg_lines.append("VM: {} ({})".format(vm_name, vm_id))
+            err_msg_lines.append("Destroy finds a run's VMs by this tag and "
+                                 "will not remove this VM; delete it in "
+                                 "vCenter or tag it, then re-apply.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise VsOwnershipError(err_msg) from xcpt
+        return
 
     def apply_disks(self, *, spec: Any, run_id: str, aspects: Any,
                     instance_state: Dict[str, ProvisionedResource],

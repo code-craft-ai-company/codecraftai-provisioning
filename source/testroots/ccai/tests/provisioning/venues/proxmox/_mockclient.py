@@ -17,6 +17,9 @@ import json
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
+from ccai.restclient.proxmox.apigroups.firewallgroup import FirewallGroup
+from ccai.restclient.proxmox.apigroups.qemugroup import QemuGroup
+from ccai.restclient.proxmox.apigroups.storagegroup import StorageGroup
 from ccai.restclient.proxmox.model.proxmoxnetworkinterface import (
     ProxmoxNetworkInterface
 )
@@ -161,9 +164,13 @@ class _MockNetworksGroup:
         return
 
 
-class _MockQemuGroup:
+class _MockQemuGroup(QemuGroup):
     """
         In-memory stand-in for the interop ``QemuGroup``.
+
+        The methods it does not override are the real restclient-proxmox
+        ones; they send their HTTP request through
+        :meth:`MockProxmoxClient.request`.
     """
 
     def __init__(self, *, owner: "MockProxmoxClient") -> None:
@@ -172,6 +179,7 @@ class _MockQemuGroup:
 
             :param owner: The owning :class:`MockProxmoxClient`.
         """
+        super().__init__(owner)
         self._owner = owner
         return
 
@@ -352,9 +360,13 @@ class _MockQemuGroup:
         return rtnval
 
 
-class _MockFirewallGroup:
+class _MockFirewallGroup(FirewallGroup):
     """
         In-memory stand-in for the interop ``FirewallGroup``.
+
+        The methods it does not override are the real restclient-proxmox
+        ones; they send their HTTP request through
+        :meth:`MockProxmoxClient.request`.
     """
 
     def __init__(self, *, owner: "MockProxmoxClient") -> None:
@@ -363,6 +375,7 @@ class _MockFirewallGroup:
 
             :param owner: The owning :class:`MockProxmoxClient`.
         """
+        super().__init__(owner)
         self._owner = owner
         return
 
@@ -383,9 +396,13 @@ class _MockFirewallGroup:
         return
 
 
-class _MockStorageGroup:
+class _MockStorageGroup(StorageGroup):
     """
         In-memory stand-in for the interop ``StorageGroup``.
+
+        The methods it does not override are the real restclient-proxmox
+        ones; they send their HTTP request through
+        :meth:`MockProxmoxClient.request`.
     """
 
     def __init__(self, *, owner: "MockProxmoxClient") -> None:
@@ -394,6 +411,7 @@ class _MockStorageGroup:
 
             :param owner: The owning :class:`MockProxmoxClient`.
         """
+        super().__init__(owner)
         self._owner = owner
         return
 
@@ -504,8 +522,9 @@ class MockProxmoxClient:
             for bridge in effective_bridges:
                 pool[bridge] = ProxmoxNetworkInterface(
                     iface=bridge, iface_type="bridge", active=True)
-        # Raw-call state: ISO volumes per storage, VM config and firewall
-        # options per VMID, and a log of (method, leaf) calls.
+        # HTTP-level state served by request(): ISO volumes per storage,
+        # VM config and firewall options per VMID, and a log of
+        # (method, leaf) calls.
         self.iso_state: Dict[str, Dict[str, bytes]] = {}
         self.vm_config: Dict[int, Dict[str, Any]] = {}
         self.firewall_options: Dict[int, Dict[str, Any]] = {}
@@ -535,9 +554,10 @@ class MockProxmoxClient:
                 headers: Optional[Dict[str, str]] = None,
                 aspects: Any = None) -> _MockResponse:
         """
-            Serve the raw calls the venue sends through
-            ``ProxmoxClient.request`` (ISO upload / list / delete, VM
-            config, VM firewall options).
+            Serve the HTTP requests the real restclient-proxmox group
+            methods send through ``ProxmoxClient.request`` (ISO upload /
+            list / delete, VM config, VM firewall options), so the venue's
+            calls run the upstream request building and error mapping.
 
             :param method: The HTTP method.
             :param leaf: The ``/api2/json/...`` leaf.

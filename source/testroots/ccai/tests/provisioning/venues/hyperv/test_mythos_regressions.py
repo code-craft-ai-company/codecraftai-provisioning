@@ -12,13 +12,20 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import inspect
 import tempfile
 
 from pathlib import Path
 from typing import Any, Dict, List
 
 from ccai import testbase
+from ccai.errors.exceptions import SkipError
 
+from ccai.interop.hyperv.apigroups.hostgroup import HostGroup
+from ccai.interop.hyperv.apigroups.vhdxgroup import VhdxGroup
+from ccai.interop.hyperv.exceptions.hypervcmdleterror import (
+    HypervCmdletError
+)
 
 from ccai.provisioning.aspects.provisioningaspects import (
     ProvisioningAspects
@@ -48,7 +55,7 @@ from ccai.tests.provisioning.venues.hyperv._mockclient import (
     MockHypervClient
 )
 from ccai.tests.provisioning.venues.hyperv._specfactory import (
-    make_basic_spec, make_vpn_join
+    make_basic_spec, make_instance, make_keypair, make_network, make_vpn_join
 )
 from ccai.tests.provisioning.venues.hyperv.factories import (
     FakeVpnControlPlane
@@ -79,6 +86,18 @@ def _provisioner(*, client: Any, spec: HypervSpec,
     return rtnval
 
 
+def _windows_spec() -> HypervSpec:
+    """
+        A HypervSpec with one Windows instance carrying a vpn_join (the
+        SetupComplete.cmd route).
+    """
+    instance = make_instance(name="vm-win", image_family="windows-server",
+                             vpn_join=make_vpn_join())
+    rtnval = HypervSpec(networks=[make_network()],
+                        keypairs=[make_keypair()], instances=[instance])
+    return rtnval
+
+
 class _NoHostWriteClient(MockHypervClient):
     """
         MockHypervClient shaped like interop-hyperv 1.3.0: no host-side
@@ -89,6 +108,46 @@ class _NoHostWriteClient(MockHypervClient):
         super().__init__()
         del self.host
         return
+
+
+class _VhdxWithoutInject:
+    """
+        A vhdx API group without ``inject_file`` (interop-hyperv 1.3.0).
+    """
+
+    def __init__(self, *, inner: Any) -> None:
+        self._inner = inner
+        return
+
+    def __getattr__(self, name: str) -> Any:
+        if name == "inject_file":
+            raise AttributeError(name)
+        rtnval = getattr(self._inner, name)
+        return rtnval
+
+
+class _NoVhdxInjectClient(MockHypervClient):
+    """
+        MockHypervClient shaped like interop-hyperv 1.3.0: no VHDX file
+        injection.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.vhdx = _VhdxWithoutInject(inner=self.vhdx)
+        return
+
+
+class _FailingHostWrite:
+    """
+        A host API group whose ``write_file`` fails the way interop-hyperv
+        reports a host failure.
+    """
+
+    def write_file(self, *, path: str, content: bytes,
+                   aspects: Any = None) -> None:
+        raise HypervCmdletError("write_file failed: Access is denied.",
+                                exit_code=1)
 
 
 class _Recorder:
@@ -116,19 +175,176 @@ class _Recorder:
         return _call
 
 
-def test_myt082_bootstrap_without_host_write_fails_validate():
+def test_myt082_linux_bootstrap_without_host_write_fails_validate():
     """
-        MYT-082 (D42): with no host-side write in the client (interop-hyperv
-        1.3.0), a spec whose instance needs cidata fails validate and apply
-        creates nothing, instead of attaching an ISO nobody wrote.
+        MYT-082: a client without ``host.write_file`` (older than
+        interop-hyperv 1.4.0) is refused at validate, naming the missing
+        method and the release that has it.
     """
-    client = _NoHostWriteClient()
-    prov = _provisioner(client=client, spec=make_basic_spec())
-    with testbase.raises(HvValidationError):
+    prov = _provisioner(client=_NoHostWriteClient(), spec=make_basic_spec())
+    with testbase.raises(HvValidationError) as caught:
         prov.validate(aspects=_aspects())
-    with testbase.raises(HvValidationError):
+    message = str(caught.exception)
+    assert "vm-app" in message
+    assert "host.write_file" in message
+    assert "codecraftai-interop-hyperv 1.4.0" in message
+    return
+
+
+def test_myt082_windows_bootstrap_without_vhdx_inject_fails_validate():
+    """
+        MYT-082: a client without ``vhdx.inject_file`` is refused at validate
+        for a Windows instance that needs SetupComplete.cmd.
+    """
+    prov = _provisioner(client=_NoVhdxInjectClient(), spec=_windows_spec(),
+                        vpn_control_plane=FakeVpnControlPlane())
+    with testbase.raises(HvValidationError) as caught:
+        prov.validate(aspects=_aspects())
+    message = str(caught.exception)
+    assert "vm-win" in message
+    assert "vhdx.inject_file" in message
+    assert "codecraftai-interop-hyperv 1.4.0" in message
+    return
+
+
+def test_myt082_linux_bootstrap_validates_with_host_write():
+    """
+        MYT-082: with ``host.write_file`` available, a Linux instance that
+        needs cidata is no longer refused at validate.
+    """
+    prov = _provisioner(client=MockHypervClient(), spec=make_basic_spec())
+    result = prov.validate(aspects=_aspects())
+    assert result.ok is True
+    return
+
+
+def test_myt082_windows_bootstrap_validates_with_vhdx_inject():
+    """
+        MYT-082: with ``vhdx.inject_file`` available, a Windows vpn_join
+        instance is no longer refused at validate.
+    """
+    prov = _provisioner(client=MockHypervClient(), spec=_windows_spec(),
+                        vpn_control_plane=FakeVpnControlPlane())
+    result = prov.validate(aspects=_aspects())
+    assert result.ok is True
+    return
+
+
+def test_myt082_venue_calls_match_interop_hyperv_file_writes():
+    """
+        MYT-082: the keyword-only parameters the venue passes exist on the
+        real interop-hyperv HostGroup.write_file / VhdxGroup.inject_file.
+    """
+    expected = {
+        HostGroup.write_file: ["path", "content", "aspects"],
+        VhdxGroup.inject_file: ["vhdx_path", "guest_path", "content",
+                                "aspects"],
+    }
+    for method, names in expected.items():
+        params = inspect.signature(method).parameters
+        for name in names:
+            assert name in params, (method.__qualname__, name)
+            assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+    return
+
+
+def test_myt082_cidata_iso_is_written_before_dvd_attach_and_start():
+    """
+        MYT-082: the cidata ISO is written to the host first, then attached
+        from the same path, and only then is the VM started.
+    """
+    client = MockHypervClient()
+    log: List[Dict[str, Any]] = []
+    for group in ("host", "adapters", "vms"):
+        setattr(client, group, _Recorder(inner=getattr(client, group),
+                                         log=log, group=group))
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    prov.apply(aspects=_aspects())
+
+    order = [entry["call"] for entry in log
+             if entry["call"] in ("host.write_file",
+                                  "adapters.add_vm_dvd_drive",
+                                  "vms.start_vm")]
+    assert order == ["host.write_file", "adapters.add_vm_dvd_drive",
+                     "vms.start_vm"], order
+    write = [entry for entry in log if entry["call"] == "host.write_file"][0]
+    dvd = [entry for entry in log
+           if entry["call"] == "adapters.add_vm_dvd_drive"][0]
+    assert write["kwargs"]["path"] == dvd["kwargs"]["iso_path"]
+    assert write["kwargs"]["path"].endswith("vm-app-cidata.iso")
+    assert isinstance(write["kwargs"]["content"], bytes)
+    return
+
+
+def test_myt082_windows_setupcomplete_is_injected_before_start():
+    """
+        MYT-082: a Windows vpn_join instance gets SetupComplete.cmd (with
+        the minted auth key) injected into its boot VHDX while the VM is
+        still off; no DVD drive is attached.
+    """
+    client = MockHypervClient()
+    log: List[Dict[str, Any]] = []
+    for group in ("vhdx", "adapters", "vms"):
+        setattr(client, group, _Recorder(inner=getattr(client, group),
+                                         log=log, group=group))
+    prov = _provisioner(client=client, spec=_windows_spec(),
+                        vpn_control_plane=FakeVpnControlPlane())
+    prov.apply(aspects=_aspects())
+
+    order = [entry["call"] for entry in log
+             if entry["call"] in ("vms.new_vm", "vhdx.inject_file",
+                                  "vms.start_vm")]
+    assert order == ["vms.new_vm", "vhdx.inject_file", "vms.start_vm"], order
+    assert client.calls["add_vm_dvd_drive"] == 0
+    injected = [key for key in client.vhdx_files]
+    assert len(injected) == 1
+    vhdx_path, guest_path = injected[0]
+    assert vhdx_path.endswith("vm-win-boot.vhdx")
+    assert guest_path == "Windows/Setup/Scripts/SetupComplete.cmd"
+    body = client.vhdx_files[injected[0]].decode("utf-8")
+    assert body.startswith("@echo off")
+    assert "tailscale" in body
+    return
+
+
+def test_myt082_failed_cidata_write_removes_the_new_vm():
+    """
+        MYT-082: when the cidata ISO cannot be written, the host error is
+        raised unchanged and the just-created VM and its boot VHDX are
+        removed, so nothing half-built is adopted by the next apply.
+    """
+    client = MockHypervClient()
+    client.host = _FailingHostWrite()
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    with testbase.raises(HypervCmdletError) as caught:
         prov.apply(aspects=_aspects())
-    assert client.mutation_total() == 0
+    assert "Access is denied" in str(caught.exception)
+    assert "vm-app" not in client.vms_state
+    assert [p for p in client.vhdx_state if p.endswith("-boot.vhdx")] == []
+    assert client.calls["add_vm_dvd_drive"] == 0
+    assert client.calls["start_vm"] == 0
+    return
+
+
+def test_myt082_apply_after_failed_write_recreates_and_delivers():
+    """
+        MYT-082: after a failed delivery, a re-apply with a working host
+        write creates the VM again and attaches its cidata ISO.
+    """
+    client = MockHypervClient()
+    working_host = client.host
+    client.host = _FailingHostWrite()
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    with testbase.raises(HypervCmdletError):
+        prov.apply(aspects=_aspects())
+
+    client.host = working_host
+    result = prov.apply(aspects=_aspects())
+    assert [r.name for r in result.created if r.kind == "instance"] == [
+        "vm-app"]
+    assert client.vms_state["vm-app"].state == "Running"
+    assert [p for p in client.host_files
+            if p.endswith("vm-app-cidata.iso")] != []
     return
 
 
@@ -316,3 +532,15 @@ def test_myt417_foreign_same_named_vm_is_refused():
         assert client.calls["new_switch"] == 0
         assert client.vms_state["vm-app"].processor_count == 8
     return
+
+
+def test_myt082_real_host_bootstrap_delivery():
+    """
+        MYT-082 on a real Hyper-V host: a Linux VM boots with the cidata ISO
+        written by host.write_file (hostname and SSH key applied), and a
+        Windows VM runs the SetupComplete.cmd injected into its boot VHDX.
+    """
+    raise SkipError("Needs a real Hyper-V host (pwsh over WinRM or "
+                    "OpenSSH) with Linux and sysprepped Windows parent "
+                    "VHDXs; the unit suite covers delivery with a mock "
+                    "client.")

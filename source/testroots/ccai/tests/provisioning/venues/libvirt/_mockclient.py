@@ -184,24 +184,39 @@ class _MockVolumesGroup:
         return
 
     def upload_volume(self, *, pool_name: str, name: str, content: bytes,
-                      aspects: Any) -> None:
+                      aspects: Any) -> LibvirtVolume:
         """
-            Upload bytes into an existing volume (the ``virsh vol-upload``
-            primitive requested from codecraftai-interop-libvirt).
+            Upload bytes into a volume, like interop-libvirt 1.4.0
+            ``VolumesGroup.upload_volume``: a missing volume is created raw
+            at ``len(content)`` bytes; an existing volume that is not raw or
+            is smaller than the content is refused and left unwritten.
 
             :param pool_name: The pool name.
             :param name: The volume name.
             :param content: The bytes to write.
             :param aspects: Behaviour control (unused).
 
-            :returns: ``None``.
+            :returns: The volume record.
+
+            :raises: RuntimeError for a refused existing volume.
         """
-        pool = self._owner.volumes_state.get(pool_name, {})
-        if name not in pool:
-            raise RuntimeError("volume {}/{} does not exist".format(
-                pool_name, name))
+        pool = self._owner.volumes_state.setdefault(pool_name, {})
+        record = pool.get(name, None)
+        if record is None:
+            record = LibvirtVolume(
+                name=name, pool_name=pool_name,
+                path="/var/lib/libvirt/{}/{}".format(pool_name, name),
+                capacity_bytes=len(content), allocation_bytes=0,
+                volume_format="raw")
+            pool[name] = record
+        elif record.volume_format not in ("raw", ""):
+            raise RuntimeError("The existing volume is not a raw volume.")
+        elif record.capacity_bytes < len(content):
+            raise RuntimeError("The existing volume is smaller than the "
+                               "content to upload.")
         self._owner.uploaded[(pool_name, name)] = bytes(content)
-        return
+        rtnval = record
+        return rtnval
 
 
 class _MockDomainsGroup:

@@ -15,7 +15,11 @@ __credits__ = []
 
 
 import contextlib
+import inspect
 import json
+import logging
+import os
+import uuid
 
 from typing import Any, Dict, Generator, List, Optional
 
@@ -23,13 +27,14 @@ from ccai import testbase
 
 from ccai.credentials.basiccredential import BasicCredential
 from ccai.credentials.vspherecredential import VSphereCredential
+from ccai.errors.exceptions import SkipError
 
 from ccai.provisioning.aspects.provisioningaspects import (
     ProvisioningAspects
 )
 from ccai.provisioning.model.cloud.cloudvenue import CloudVenue
 from ccai.provisioning.venues.vsphere.vserrors import (
-    VsDestroyIncompleteError, VsValidationError
+    VsDestroyIncompleteError, VsOwnershipError, VsValidationError
 )
 from ccai.provisioning.venues.vsphere.vsphereops import VSphereOps
 from ccai.provisioning.venues.vsphere.vspherecloudprovisioner import (
@@ -42,6 +47,8 @@ from ccai.provisioning.venues.vsphere.vspherevenueconfig import (
 import ccai.restclient.vsphere.apigroups.contentgroup as _contentgroup
 import ccai.restclient.vsphere.apigroups.guestgroup as _guestgroup
 import ccai.restclient.vsphere.apigroups.vmgroup as _vmgroup
+from ccai.restclient.vsphere.apigroups.tagginggroup import TaggingGroup
+from ccai.restclient.vsphere.aspectsvsphere import AspectsVSphere
 from ccai.restclient.vsphere.vsphereclient import VSphereClient
 
 from ccai.tests.provisioning.venues.vsphere._mockvsphere import (
@@ -132,6 +139,36 @@ def _fake_vcenter(*, bodies: Optional[Dict[str, Any]] = None
     finally:
         for module, original in zip(_PATCHED_MODULES, originals):
             module.ReauthenticatingSession = original
+    return
+
+
+class _ListHandler(logging.Handler):
+    """
+        Collects log records.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.records: List[logging.LogRecord] = []
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.records.append(record)
+        return
+
+
+@contextlib.contextmanager
+def _captured(logger: logging.Logger
+              ) -> Generator[List[logging.LogRecord], None, None]:
+    """
+        Collect the records a logger emits inside the block.
+    """
+    handler = _ListHandler()
+    logger.addHandler(handler)
+    try:
+        yield handler.records
+    finally:
+        logger.removeHandler(handler)
     return
 
 
@@ -378,19 +415,392 @@ def test_apply_with_a_missing_port_group_creates_nothing() -> None:
     return
 
 
-def test_destroy_without_spec_refuses() -> None:
+def _applied(*, spec: Any = None) -> Any:
     """
-        MYT-427: destroy with spec=None no longer reports success while the
-        run's VMs keep running.
+        Apply ``basic_spec`` for run ``vsrun01`` over a fresh mock vCenter.
+
+        :returns: ``(ops, vm_id)`` of the created VM.
     """
     ops = MockVSphereOps(library_items={"ubuntu-22.04": "item-ubuntu"})
-    _provisioner(ops=ops, spec=basic_spec(with_volume=False)).apply(
-        aspects=_aspects())
-    assert len(ops.vms) == 1
+    if spec is None:
+        spec = basic_spec(with_volume=False)
+    _provisioner(ops=ops, spec=spec).apply(aspects=_aspects())
+    rtnval = (ops, ops.vm_id_of(name="vsrun01-inst-a"))
+    return rtnval
 
-    bare = _provisioner(ops=ops, spec=None)
-    with testbase.raises(VsValidationError):
-        bare.destroy(aspects=_aspects(confirm=True))
+
+def test_destroy_without_spec_deletes_the_runs_tagged_vms() -> None:
+    """
+        MYT-427: destroy with spec=None finds the run's VMs by the run tag
+        and deletes them (it used to report success, then to refuse).
+    """
+    ops, vm_id = _applied()
+
+    deleted = _provisioner(ops=ops, spec=None)._destroy_stages.destroy(
+        spec=None, run_id="vsrun01", aspects=_aspects(confirm=True),
+        vpn_control_plane=None, vpn_records=[])
+
+    assert deleted == [vm_id]
+    assert len(ops.vms) == 0
+    return
+
+
+def test_destroy_without_spec_returns_normally() -> None:
+    """
+        MYT-427: the provisioner-level destroy with spec=None completes.
+    """
+    ops, _ = _applied()
+
+    _provisioner(ops=ops, spec=None).destroy(aspects=_aspects(confirm=True))
+
+    assert len(ops.vms) == 0
+    return
+
+
+def test_apply_tags_every_created_vm() -> None:
+    """
+        MYT-427: apply ensures the run tag and attaches it to the VM it
+        created.
+    """
+    ops, vm_id = _applied()
+
+    tag_id = ops.find_run_tag(run_id="vsrun01", aspects=None)
+    assert tag_id is not None
+    assert ops.tag_attachments[tag_id] == [vm_id]
+    return
+
+
+def test_apply_tags_before_customizing_the_vm() -> None:
+    """
+        MYT-427: the tag is attached right after create, before guest
+        customization and power-on, so a later failure leaves a tagged VM.
+    """
+    ops, vm_id = _applied()
+
+    attach_at = [i for i, call in enumerate(ops.calls)
+                 if call.startswith("attach_run_tag:")][0]
+    customize_at = ops.calls.index("apply_guest_customization:" + vm_id)
+    assert attach_at < customize_at
+    return
+
+
+def test_apply_attach_failure_stops_apply_naming_the_vm() -> None:
+    """
+        MYT-427: a VM the tag cannot be attached to fails the apply with
+        its name, instead of leaving an untracked VM silently.
+    """
+    ops = MockVSphereOps(library_items={"ubuntu-22.04": "item-ubuntu"})
+
+    def refusing_attach(*, tag_id: str, vm_id: str, aspects: Any) -> None:
+        raise RuntimeError("attach refused")
+
+    ops.attach_run_tag = refusing_attach
+    with testbase.raises(VsOwnershipError) as caught:
+        _provisioner(ops=ops, spec=basic_spec(with_volume=False)).apply(
+            aspects=_aspects())
+    assert "vsrun01-inst-a" in str(caught.exception)
+    assert not any(call.startswith("power:start")
+                   for call in ops.calls)
+    return
+
+
+def test_reapply_does_not_tag_an_untagged_vm_with_the_runs_name() -> None:
+    """
+        MYT-427: a VM already named like the run's VM but without the tag
+        (e.g. from a version before run tagging) is reused, never adopted.
+    """
+    ops = MockVSphereOps(library_items={"ubuntu-22.04": "item-ubuntu"})
+    ops.add_untagged_vm(name="vsrun01-inst-a")
+
+    result = _provisioner(ops=ops, spec=basic_spec(with_volume=False)).apply(
+        aspects=_aspects())
+
+    assert "inst-a" in result.skipped
+    assert not any(call.startswith("attach_run_tag:")
+                   for call in ops.calls)
+    return
+
+
+def test_destroy_without_run_tag_deletes_nothing() -> None:
+    """
+        MYT-427: when the run has no tag it owns no VM: nothing is deleted
+        (no guessing by name), and destroy returns normally.
+    """
+    ops = MockVSphereOps(library_items={"ubuntu-22.04": "item-ubuntu"})
+    ops.add_untagged_vm(name="vsrun01-inst-a")
+
+    _provisioner(ops=ops, spec=basic_spec(with_volume=False)).destroy(
+        aspects=_aspects(confirm=True))
+
+    assert "vsrun01-inst-a" in ops.vms
+    assert not any(call.startswith(("delete_vm", "power:"))
+                   for call in ops.calls)
+    return
+
+
+def test_destroy_without_run_tag_reports_it() -> None:
+    """
+        MYT-427: the absent run tag is reported.
+    """
+    ops = MockVSphereOps()
+    logger = logging.getLogger(
+        "ccai.provisioning.venues.vsphere.vsdestroystages")
+    with _captured(logger) as records:
+        _provisioner(ops=ops, spec=None).destroy(
+            aspects=_aspects(confirm=True))
+    assert any("no run tag" in record.getMessage() for record in records)
+    return
+
+
+def test_destroy_leaves_an_untagged_legacy_vm_and_reports_it() -> None:
+    """
+        MYT-427: a VM named like the run's VM without the run tag (created
+        before run tagging) is left in place and named in a warning, while
+        the run's tagged VMs are deleted.
+    """
+    spec = basic_spec(with_volume=False)
+    ops, vm_id = _applied(spec=spec)
+    legacy_id = ops.add_untagged_vm(name="vsrun01-inst-legacy")
+    logger = logging.getLogger(
+        "ccai.provisioning.venues.vsphere.vsdestroystages")
+
+    with _captured(logger) as records:
+        _provisioner(ops=ops, spec=None).destroy(
+            aspects=_aspects(confirm=True))
+
+    assert list(ops.vms.keys()) == ["vsrun01-inst-legacy"]
+    assert any("vsrun01-inst-legacy" in record.getMessage()
+               and legacy_id in record.getMessage() for record in records)
+    assert "delete_vm:{}".format(legacy_id) not in ops.calls
+    assert "delete_vm:{}".format(vm_id) in ops.calls
+    return
+
+
+def test_destroy_leaves_other_runs_vms() -> None:
+    """
+        MYT-427: only VMs carrying this run's tag are deleted.
+    """
+    ops = MockVSphereOps(library_items={"ubuntu-22.04": "item-ubuntu"})
+    spec = basic_spec(with_volume=False)
+    _provisioner(ops=ops, spec=spec).apply(aspects=_aspects())
+    _provisioner(ops=ops, spec=spec).apply(
+        aspects=ProvisioningAspects(runid="otherrun", verify_timeout=1.0,
+                                    verify_interval=0.01))
+
+    _provisioner(ops=ops, spec=None).destroy(aspects=_aspects(confirm=True))
+
+    assert list(ops.vms.keys()) == ["otherrun-inst-a"]
+    assert ops.find_run_tag(run_id="otherrun", aspects=None) is not None
+    return
+
+
+def test_destroy_deletes_the_run_tag_after_every_vm() -> None:
+    """
+        MYT-427: the run tag is deleted once every VM is gone, so runs do
+        not leak one tag each.
+    """
+    ops, vm_id = _applied()
+
+    _provisioner(ops=ops, spec=None).destroy(aspects=_aspects(confirm=True))
+
+    assert ops.find_run_tag(run_id="vsrun01", aspects=None) is None
+    delete_tag_at = [i for i, call in enumerate(ops.calls)
+                     if call.startswith("delete_tag:")][0]
+    assert ops.calls.index("delete_vm:" + vm_id) < delete_tag_at
+    return
+
+
+def test_destroy_keeps_the_run_tag_when_a_vm_delete_fails() -> None:
+    """
+        MYT-427: after a failed VM delete the tag stays, the failure is
+        raised, and a retry still finds and deletes the VM.
+    """
+    ops, vm_id = _applied()
+    provisioner = _provisioner(ops=ops, spec=None)
+    real_delete = ops.delete_vm
+
+    def refusing_delete(*, vm_id: str, aspects: Any) -> None:
+        raise RuntimeError("delete refused")
+
+    ops.delete_vm = refusing_delete
+    with testbase.raises(VsDestroyIncompleteError):
+        provisioner.destroy(aspects=_aspects(confirm=True))
+    assert ops.find_run_tag(run_id="vsrun01", aspects=None) is not None
+
+    ops.delete_vm = real_delete
+    provisioner.destroy(aspects=_aspects(confirm=True))
+    assert len(ops.vms) == 0
+    assert ops.find_run_tag(run_id="vsrun01", aspects=None) is None
+    return
+
+
+def test_destroy_reports_a_run_tag_it_could_not_delete() -> None:
+    """
+        MYT-427: a failed tag delete is raised too (a retry removes it).
+    """
+    ops, _ = _applied()
+
+    def refusing_tag_delete(*, tag_id: str, aspects: Any) -> None:
+        raise RuntimeError("tag delete refused")
+
+    ops.delete_tag = refusing_tag_delete
+    with testbase.raises(VsDestroyIncompleteError) as caught:
+        _provisioner(ops=ops, spec=None).destroy(
+            aspects=_aspects(confirm=True))
+    assert "run tag vsrun01" in str(caught.exception)
+    assert len(ops.vms) == 0
+    return
+
+
+def test_inventory_without_spec_lists_the_runs_tagged_vms() -> None:
+    """
+        MYT-427: inventory with spec=None lists the run's VMs (by tag),
+        neutral names taken from the run-scoped VM name.
+    """
+    ops, vm_id = _applied()
+    ops.add_untagged_vm(name="vsrun01-inst-legacy")
+
+    found = _provisioner(ops=ops, spec=None).inventory(aspects=_aspects())
+
+    assert [(r.name, r.venue_id) for r in found] == [("inst-a", vm_id)]
+    return
+
+
+def test_inventory_without_run_tag_is_empty() -> None:
+    """
+        MYT-427: no run tag, no VMs (look-alike names are not listed).
+    """
+    ops = MockVSphereOps()
+    ops.add_untagged_vm(name="vsrun01-inst-a")
+
+    found = _provisioner(ops=ops, spec=None).inventory(aspects=_aspects())
+
+    assert found == []
+    assert not any(call.startswith("ensure_run_tag") for call in ops.calls)
+    return
+
+
+class _SignatureTagging:
+    """
+        Stands in for the real TaggingGroup: binds every call's keywords to
+        restclient-vsphere 1.4.0's TaggingGroup signature and answers with
+        scripted values.
+    """
+
+    def __init__(self, *, answers: Dict[str, Any]) -> None:
+        self.calls: List[Any] = []
+        self._answers = answers
+        return
+
+    def __getattr__(self, name: str) -> Any:
+        method = getattr(TaggingGroup, name)
+
+        def call(**kwargs: Any) -> Any:
+            inspect.signature(method).bind(None, **kwargs)
+            self.calls.append((name, kwargs))
+            rtnval = self._answers.get(name, None)
+            return rtnval
+
+        return call
+
+
+class _TaggingClient:
+    def __init__(self, *, answers: Dict[str, Any]) -> None:
+        self.Tagging = _SignatureTagging(answers=answers)
+        return
+
+
+def test_ops_ensure_run_tag_uses_a_vm_scoped_single_category() -> None:
+    """
+        MYT-427: VSphereOps.ensure_run_tag ensures the codecraftai-run-id
+        category (SINGLE, VirtualMachine) and the run's tag in it,
+        forwarding AspectsVSphere.
+    """
+    client = _TaggingClient(answers={"ensure_category": "urn:cat-1",
+                                     "ensure_tag": "urn:tag-1"})
+    tag_id = VSphereOps(client=client).ensure_run_tag(
+        run_id="vsrun01", aspects=_aspects())
+
+    assert tag_id == "urn:tag-1"
+    (cat_name, cat_kwargs), (tag_name, tag_kwargs) = client.Tagging.calls
+    assert cat_name == "ensure_category"
+    assert cat_kwargs["name"] == "codecraftai-run-id"
+    assert cat_kwargs["cardinality"] == "SINGLE"
+    assert cat_kwargs["associable_types"] == ["VirtualMachine"]
+    assert isinstance(cat_kwargs["aspects"], AspectsVSphere)
+    assert tag_name == "ensure_tag"
+    assert tag_kwargs["category_id_or_name"] == "urn:cat-1"
+    assert tag_kwargs["name"] == "vsrun01"
+    return
+
+
+def test_ops_find_run_tag_never_creates() -> None:
+    """
+        MYT-427: destroy's lookup uses find_tag only.
+    """
+    client = _TaggingClient(answers={"find_tag": None})
+    found = VSphereOps(client=client).find_run_tag(run_id="vsrun01",
+                                                   aspects=_aspects())
+    assert found is None
+    assert [name for name, _ in client.Tagging.calls] == ["find_tag"]
+    assert client.Tagging.calls[0][1]["category_id_or_name"] == \
+        "codecraftai-run-id"
+    return
+
+
+def test_ops_list_tagged_vm_ids_keeps_only_vms() -> None:
+    """
+        MYT-427: objects of other types carrying the tag are not VMs to
+        delete.
+    """
+    client = _TaggingClient(answers={"list_attached_objects": [
+        {"type": "VirtualMachine", "id": "vm-1"},
+        {"type": "Datastore", "id": "datastore-9"}]})
+    found = VSphereOps(client=client).list_tagged_vm_ids(
+        tag_id="urn:tag-1", aspects=_aspects())
+    assert found == ["vm-1"]
+    return
+
+
+def test_ops_attach_and_delete_bind_to_tagging_group() -> None:
+    """
+        MYT-427: attach_run_tag and delete_tag send keywords the real
+        TaggingGroup accepts.
+    """
+    client = _TaggingClient(answers={})
+    ops = VSphereOps(client=client)
+    ops.attach_run_tag(tag_id="urn:tag-1", vm_id="vm-1", aspects=_aspects())
+    ops.delete_tag(tag_id="urn:tag-1", aspects=_aspects())
+    assert client.Tagging.calls[0] == ("attach_tag", {
+        "tag_id": "urn:tag-1", "object_type": "VirtualMachine",
+        "object_id": "vm-1", "aspects": client.Tagging.calls[0][1]["aspects"]})
+    assert client.Tagging.calls[1][0] == "delete_tag"
+    return
+
+
+def test_run_tag_round_trip_against_real_vcenter() -> None:
+    """
+        MYT-427 against a real vCenter: apply tags the VM, destroy with
+        spec=None deletes it and the run tag.  Needs RUN_LIVE_VSPHERE=1 and
+        a lab vCenter; never runs in the gate.
+    """
+    if os.environ.get("RUN_LIVE_VSPHERE", "") != "1":
+        err_msg = ("Needs a real vCenter: set RUN_LIVE_VSPHERE=1 with "
+                   "VSPHERE_HOST / VSPHERE_USER / VSPHERE_PASSWORD and a "
+                   "lab whose content library holds ubuntu-22.04.")
+        raise SkipError(err_msg)
+
+    credential = BasicCredential(identifier="vs-live", categories=["basic"],
+                                 username=os.environ["VSPHERE_USER"],
+                                 password=os.environ["VSPHERE_PASSWORD"])
+    ops = VSphereOps(client=VSphereClient(host=os.environ["VSPHERE_HOST"],
+                                          credential=credential))
+    run_id = "live-{}".format(uuid.uuid4().hex[:8])
+    tag_id = ops.ensure_run_tag(run_id=run_id, aspects=_aspects())
+    assert ops.find_run_tag(run_id=run_id, aspects=_aspects()) == tag_id
+    assert ops.list_tagged_vm_ids(tag_id=tag_id, aspects=_aspects()) == []
+    ops.delete_tag(tag_id=tag_id, aspects=_aspects())
+    assert ops.find_run_tag(run_id=run_id, aspects=_aspects()) is None
     return
 
 

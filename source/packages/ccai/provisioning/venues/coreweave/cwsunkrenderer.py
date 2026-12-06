@@ -33,9 +33,16 @@ class CwSunkRenderer:
         the same inputs yields a byte-identical bundle, which is the
         property the idempotent plan/apply pipeline relies on.
 
-        Each rendered manifest is a plain dict ready to hand to the
-        Kubernetes interop's manifest-apply surface; this venue never speaks
-        the Kubernetes API itself.
+        Each rendered manifest is a plain dict. The bundle is not runnable
+        yet (the MySQL StatefulSet has no root-password setting), so the
+        provisioner refuses ``sub_mode='sunk'``; once it is, the provisioner
+        translates
+        it to the interop-kubernetes typed spec of its kind (StatefulSetSpec,
+        DeploymentSpec, DaemonSetSpec) and applies it through the matching
+        primitive; this venue never speaks the Kubernetes API itself. The
+        typed specs carry no annotations, so the controller's
+        ``codecraftai-sunk-workloads`` annotation is rendered (it keeps
+        :meth:`bundle_hash` distinct per workload set) but not applied.
     """
 
     SLURM_CONTROLLER_IMAGE = "ghcr.io/coreweave/sunk-slurmctld:stable"

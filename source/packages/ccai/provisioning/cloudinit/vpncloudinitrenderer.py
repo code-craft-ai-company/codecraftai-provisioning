@@ -44,6 +44,10 @@ SUPPORTED_LINUX_FAMILIES = frozenset(
 )
 
 
+#: Every character the PowerShell tokenizer accepts as a single quote.
+POWERSHELL_SINGLE_QUOTE_CHARACTERS = "'\u2018\u2019\u201a\u201b"
+
+
 def _validate_image_family(*, image_family: str) -> ImageFamily:
     """
         Resolve the image family onto its canonical member.
@@ -284,7 +288,10 @@ def _render_windows_tailscale(*, spec: VPNJoinSpec, authkey: str,
         :returns: The ``commandToExecute`` string.
     """
     def _ps_quote(value: str) -> str:
-        rtnval = "'{}'".format(value.replace("'", "''"))
+        # PowerShell closes a single-quoted literal on the apostrophe and on U+2018, U+2019, U+201A and
+        # U+201B alike, so each of them is doubled
+        escaped = "".join(ch + ch if ch in POWERSHELL_SINGLE_QUOTE_CHARACTERS else ch for ch in value)
+        rtnval = "'{}'".format(escaped)
         return rtnval
 
     tags = list(spec.advertise_tags) if spec.advertise_tags is not None else []
