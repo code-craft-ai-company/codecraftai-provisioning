@@ -14,6 +14,9 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from ccai.interop.hyperv.exceptions.hypervcmdleterror import (
+    HypervCmdletError
+)
 from ccai.interop.hyperv.model.hypervvhdxinfo import HypervVhdxInfo
 from ccai.interop.hyperv.model.hypervvirtualswitch import (
     HypervVirtualSwitch
@@ -211,6 +214,7 @@ class _VmsGroup:
             self._store.calls["remove_vm"] = (
                 self._store.calls["remove_vm"] + 1)
             del self._store.vms_state[name]
+            self._store.dvd_isos.pop(name, None)
         return
 
     def set_vm_notes(self, *, name: str, notes: str,
@@ -429,6 +433,7 @@ class _AdaptersGroup:
         """
         self._store.calls["add_vm_dvd_drive"] = (
             self._store.calls["add_vm_dvd_drive"] + 1)
+        self._store.dvd_isos[name] = iso_path
         return
 
 
@@ -436,7 +441,8 @@ class _HostFilesGroup:
     """
         In-memory stand-in for the HypervClient ``host`` API group's
         ``write_file`` (interop-hyperv 1.4.0), which the Hyper-V venue uses
-        to put the cidata ISO on the host (MYT-082).
+        to put the cidata ISO on the host (MYT-082), and ``delete_file``
+        (interop-hyperv 1.5.0), which removes it again (D49).
     """
 
     def __init__(self, *, store: "MockHypervClient") -> None:
@@ -462,6 +468,33 @@ class _HostFilesGroup:
         self._store.host_files[path] = bytes(content)
         return
 
+    def delete_file(self, *, path: str, aspects: Any = None) -> bool:
+        """
+            Delete a file on the host, as interop-hyperv 1.5.0 does: True
+            when it existed, False when there was nothing to delete.  An
+            ISO still attached to an existing VM is in use and the delete
+            fails with HypervCmdletError, as on a real host.
+
+            :param path: The host path.
+            :param aspects: Ignored AspectsRunner.
+
+            :returns: Whether the file existed and was removed.
+
+            :raises: HypervCmdletError when the file is attached to a VM.
+        """
+        for vm_name, iso_path in self._store.dvd_isos.items():
+            if iso_path == path and vm_name in self._store.vms_state:
+                raise HypervCmdletError(
+                    "Remove-Item: the file is in use by VM {}.".format(
+                        vm_name), exit_code=1)
+        existed = path in self._store.host_files
+        if existed is True:
+            self._store.calls["delete_file"] = (
+                self._store.calls["delete_file"] + 1)
+            del self._store.host_files[path]
+        rtnval = existed
+        return rtnval
+
 
 class MockHypervClient:
     """
@@ -483,6 +516,8 @@ class MockHypervClient:
         self.vhdx_state: Dict[str, HypervVhdxInfo] = {}
         self.host_files: Dict[str, bytes] = {}
         self.vhdx_files: Dict[Tuple[str, str], bytes] = {}
+        # VM name -> ISO path attached with add_vm_dvd_drive.
+        self.dvd_isos: Dict[str, str] = {}
         self._counter: int = 0
 
         self.calls: Dict[str, int] = {
@@ -491,7 +526,7 @@ class MockHypervClient:
             "set_vm_notes": 0, "new_vhdx": 0, "delete_vhdx": 0,
             "set_vm_processor": 0, "set_vm_memory": 0,
             "add_vm_network_adapter": 0, "add_vm_hard_disk": 0,
-            "add_vm_dvd_drive": 0,
+            "add_vm_dvd_drive": 0, "delete_file": 0,
         }
 
         self.switches: _SwitchesGroup = _SwitchesGroup(store=self)

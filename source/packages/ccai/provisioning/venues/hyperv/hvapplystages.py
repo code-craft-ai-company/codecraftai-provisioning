@@ -41,6 +41,7 @@ from ccai.provisioning.model.vpn.hostnametemplate import (
     render_instance_hostname
 )
 
+from ccai.provisioning.venues.hyperv.hverrors import HvValidationError
 from ccai.provisioning.venues.hyperv.hvhostconfig import HvHostConfig
 
 from ccai.provisioning.venues.hyperv.hvnotestranslator import (
@@ -56,8 +57,104 @@ logger = logging.getLogger(__name__)
 #: writes the bootstrap delivery uses (MYT-082).
 FILE_TRANSFER_INTEROP_RELEASE = "codecraftai-interop-hyperv 1.4.0"
 
+#: The codecraftai-interop-hyperv release that added ``host.delete_file``,
+#: which removes the cidata ISO on destroy and on a failed delivery (D49).
+HOST_DELETE_INTEROP_RELEASE = "codecraftai-interop-hyperv 1.5.0"
+
 #: Guest path of the Windows first-boot script injected into the boot VHDX.
 SETUP_COMPLETE_GUEST_PATH = "Windows/Setup/Scripts/SetupComplete.cmd"
+
+#: Characters a VM name may not carry when it becomes part of a host file
+#: name: path separators, the drive / stream separator and the characters
+#: Windows forbids in a file name.
+_UNSAFE_LEAF_CHARS = frozenset('\\/:*?"<>|')
+
+
+def cidata_iso_path(*, resolver: Any, host_config: HvHostConfig,
+                    instance_name: str) -> str:
+    """
+        The host path of an instance's NoCloud ``cidata`` ISO:
+        ``<iso_root>\\<instance_name>-cidata.iso``.
+
+        The one place the path is built: apply writes and attaches the ISO
+        at this path, and the delivery rollback and destroy delete it from
+        the same path (D49).  The name must be a plain file-name part, so a
+        VM name read back from the host can never point the delete outside
+        ``iso_root``.
+
+        :param resolver: The HvResolver (supplies the host path join).
+        :param host_config: The HvHostConfig carrying ``iso_root``.
+        :param instance_name: The instance / VM name.
+
+        :returns: The ISO path on the host.
+
+        :raises: HvValidationError when the name is empty, not a str, or
+            carries a path separator, ``:``, a character Windows forbids in
+            a file name, or a control character.
+    """
+    unsafe = (not isinstance(instance_name, str)
+              or len(instance_name) == 0
+              or any(ch in _UNSAFE_LEAF_CHARS or ord(ch) < 32
+                     for ch in instance_name))
+    if unsafe is True:
+        err_msg = ("Hyper-V venue refuses to build a cidata ISO path from "
+                   "the VM name {!r}: it is not a plain file name."
+                   ).format(instance_name)
+        raise HvValidationError(err_msg)
+    rtnval = resolver._join(root=host_config.iso_root,
+                            leaf="{}-cidata.iso".format(instance_name))
+    return rtnval
+
+
+def client_can_delete_host_files(*, client: Any) -> bool:
+    """
+        Whether the Hyper-V client can delete a file on the host with
+        ``host.delete_file(*, path, aspects) -> bool`` (the cidata ISO
+        cleanup, D49).  codecraftai-interop-hyperv 1.5.0 and later offer
+        it; validate refuses a client without it for an instance that gets
+        a cidata ISO.
+
+        :param client: The HypervClient interop client.
+
+        :returns: True when ``client.host.delete_file`` is callable.
+    """
+    delete = getattr(getattr(client, "host", None), "delete_file", None)
+    rtnval = delete is not None and callable(delete)
+    return rtnval
+
+
+def delete_cidata_iso(*, client: Any, resolver: Any,
+                      host_config: HvHostConfig, instance_name: str,
+                      aspects: Any) -> bool:
+    """
+        Delete an instance's cidata ISO from the host (D49).  The ISO holds
+        the cloud-init user-data, which can include the minted VPN auth
+        key.  Call it only after the VM that had it attached is removed (an
+        attached ISO is in use and the host refuses the delete).
+
+        :param client: The HypervClient interop client.
+        :param resolver: The HvResolver.
+        :param host_config: The HvHostConfig carrying ``iso_root``.
+        :param instance_name: The VM name the ISO was built for.
+        :param aspects: The AspectsRunner.
+
+        :returns: True when the ISO existed and was removed, False when
+            there was no file (a second call, or a VM that never got one).
+
+        :raises: HvValidationError for an unsafe name (see
+            :func:`cidata_iso_path`) or a client without
+            ``host.delete_file``; whatever ``host.delete_file`` raises
+            (HypervCmdletError for a host failure).
+    """
+    iso_path = cidata_iso_path(resolver=resolver, host_config=host_config,
+                               instance_name=instance_name)
+    if not client_can_delete_host_files(client=client):
+        err_msg = ("Hyper-V venue cannot delete the cidata ISO {!r}: this "
+                   "client has no host.delete_file; {} or later is "
+                   "required.").format(iso_path, HOST_DELETE_INTEROP_RELEASE)
+        raise HvValidationError(err_msg)
+    rtnval = client.host.delete_file(path=iso_path, aspects=aspects)
+    return rtnval
 
 
 def client_can_write_host_files(*, client: Any) -> bool:
@@ -239,7 +336,8 @@ class HvApplyStages:
                   updated: List[ProvisionedResource],
                   skipped: List[str],
                   vpn_records: List[Dict[str, Any]],
-                  vpn_authkeys: Dict[str, str], aspects: Any) -> None:
+                  vpn_authkeys: Dict[str, str], aspects: Any,
+                  cidata_written: Optional[List[str]] = None) -> None:
         """
             Realise every VM and additional data volume in the spec.
 
@@ -252,6 +350,9 @@ class HvApplyStages:
             :param vpn_records: The accumulating VPN device-record list.
             :param vpn_authkeys: Map of instance name -> minted auth key.
             :param aspects: The AspectsRunner.
+            :param cidata_written: Optional accumulating list; the name of
+                each VM whose cidata ISO this apply wrote to the host is
+                appended, so destroy can delete it (D49).
 
             :returns: ``None``.
         """
@@ -284,11 +385,15 @@ class HvApplyStages:
                                  rendered_hostname=rendered_hostname)
                 continue
 
-            self._create_vm(inst=inst, run_id=run_id,
-                            switch_state=switch_state,
-                            keypair_index=keypair_index,
-                            vpn_authkeys=vpn_authkeys, aspects=aspects,
-                            rendered_hostname=rendered_hostname)
+            wrote_iso = self._create_vm(inst=inst, run_id=run_id,
+                                        switch_state=switch_state,
+                                        keypair_index=keypair_index,
+                                        vpn_authkeys=vpn_authkeys,
+                                        aspects=aspects,
+                                        rendered_hostname=rendered_hostname)
+            if wrote_iso is True and cidata_written is not None:
+                if inst.name not in cidata_written:
+                    cidata_written.append(inst.name)
             created.append(ProvisionedResource(
                 kind="instance", name=inst.name, venue_id=inst.name,
                 attributes={}, tags={}))
@@ -322,7 +427,7 @@ class HvApplyStages:
                    switch_state: Dict[str, Any],
                    keypair_index: Dict[str, Any],
                    vpn_authkeys: Dict[str, str], aspects: Any,
-                   rendered_hostname: Optional[str] = None) -> None:
+                   rendered_hostname: Optional[str] = None) -> bool:
         """
             Create and bring up a single VM.
 
@@ -335,7 +440,8 @@ class HvApplyStages:
             :param rendered_hostname: The guest hostname (defaults to the
                 instance name).
 
-            :returns: ``None``.
+            :returns: True when a cidata ISO was written to the host for
+                the VM (a Linux guest with bootstrap content).
         """
         hardware = self._resolver.size_to_hardware(size_hint=inst.size)
         parent_vhd = self._resolver.image_to_parent_vhd(
@@ -343,6 +449,11 @@ class HvApplyStages:
             arch=inst.image.architecture)
         is_windows = self._resolver.is_windows_family(
             family=inst.image.family)
+        # A Linux guest with bootstrap content gets a cidata ISO on the host
+        # (the Windows route injects into the boot VHDX instead).
+        uses_iso = (is_windows is not True
+                    and instance_needs_bootstrap_file(instance=inst,
+                                                      is_windows=is_windows))
 
         boot_vhdx = self._resolver._join(root=self._host_config.vhd_root,
                                          leaf="{}-boot.vhdx".format(
@@ -396,41 +507,64 @@ class HvApplyStages:
             # BaseException and pass straight through.
             self._discard_unbootstrapped_vm(name=inst.name,
                                             boot_vhdx=boot_vhdx,
-                                            aspects=aspects)
+                                            aspects=aspects,
+                                            delete_iso=uses_iso)
             raise
 
         self._client.vms.start_vm(name=inst.name, aspects=aspects)
-        return
+        rtnval = uses_iso
+        return rtnval
 
     def _discard_unbootstrapped_vm(self, *, name: str, boot_vhdx: str,
-                                   aspects: Any) -> None:
+                                   aspects: Any,
+                                   delete_iso: bool = False) -> None:
         """
-            Remove a just-created, never-started VM and its boot VHDX after
-            its bootstrap delivery failed (MYT-082).
+            Remove a just-created, never-started VM, its boot VHDX and (for
+            a Linux guest) its cidata ISO after its bootstrap delivery
+            failed (MYT-082, D49).
 
             Called while the delivery error is in flight, so a failure here
-            is logged and does not replace that error.
+            is logged and does not replace that error.  The ISO delete is
+            tried even when the VM could not be removed: it can hold the
+            minted VPN auth key, and a DVD drive that never attached leaves
+            it free to delete.
 
             :param name: The VM name.
             :param boot_vhdx: The VM's differencing boot VHDX path.
             :param aspects: The AspectsRunner.
+            :param delete_iso: Whether delivery wrote (or tried to write) a
+                cidata ISO for the VM.
 
             :returns: ``None``.
         """
+        vm_removed = True
         try:
             self._client.vms.remove_vm(name=name, aspects=aspects)
         except Exception as xcpt:
+            vm_removed = False
             logger.warning("Hyper-V apply could not remove VM %r after its "
                            "bootstrap delivery failed: %s: %s", name,
                            type(xcpt).__name__, xcpt)
-            return
-        try:
-            self._client.vhdx.delete_vhdx(path=boot_vhdx, aspects=aspects)
-        except Exception as xcpt:
-            logger.warning("Hyper-V apply could not delete boot VHDX %r "
-                           "after the bootstrap delivery of VM %r failed: "
-                           "%s: %s", boot_vhdx, name, type(xcpt).__name__,
-                           xcpt)
+        if vm_removed is True:
+            try:
+                self._client.vhdx.delete_vhdx(path=boot_vhdx,
+                                              aspects=aspects)
+            except Exception as xcpt:
+                logger.warning("Hyper-V apply could not delete boot VHDX %r "
+                               "after the bootstrap delivery of VM %r "
+                               "failed: %s: %s", boot_vhdx, name,
+                               type(xcpt).__name__, xcpt)
+        if delete_iso is True:
+            try:
+                delete_cidata_iso(client=self._client,
+                                  resolver=self._resolver,
+                                  host_config=self._host_config,
+                                  instance_name=name, aspects=aspects)
+            except Exception as xcpt:
+                logger.warning("Hyper-V apply could not delete the cidata "
+                               "ISO of VM %r after its bootstrap delivery "
+                               "failed: %s: %s", name, type(xcpt).__name__,
+                               xcpt)
         return
 
     def _reconcile_vm(self, *, inst: Any,
@@ -497,7 +631,9 @@ class HvApplyStages:
             to the host and attached; a Windows ``SetupComplete.cmd`` is
             injected into the boot VHDX while the VM is still off.  An
             instance without bootstrap content gets nothing attached.  A
-            failed write raises, and ``_create_vm`` removes the VM.
+            failed write or attach raises, and ``_create_vm`` removes the
+            VM, its boot VHDX and the cidata ISO (D49).  The ISO path comes
+            from :func:`cidata_iso_path`, as in the rollback and destroy.
 
             :param inst: The neutral CloudInstance.
             :param is_windows: Whether the guest is a Windows family.
@@ -545,9 +681,9 @@ class HvApplyStages:
             vpn_join=inst.vpn_join, vpn_authkey=authkey,
             rendered_hostname=rendered_hostname,
             python_environments=inst.python_environments)
-        iso_path = self._resolver._join(root=self._host_config.iso_root,
-                                        leaf="{}-cidata.iso".format(
-                                            inst.name))
+        iso_path = cidata_iso_path(resolver=self._resolver,
+                                   host_config=self._host_config,
+                                   instance_name=inst.name)
         self._client.host.write_file(
             path=iso_path, content=build_iso_image(files=payload.iso_files),
             aspects=aspects)
@@ -561,7 +697,8 @@ class HvApplyStages:
             List the instances whose bootstrap file the client cannot
             deliver to the host (MYT-082): a guard against a client older
             than codecraftai-interop-hyperv 1.4.0 (or a stand-in without
-            the file writes), reported by validate.
+            the file writes), or, for a cidata ISO, one without
+            ``host.delete_file`` (1.5.0, D49), reported by validate.
 
             :param spec: The HypervSpec.
 
@@ -603,6 +740,15 @@ class HvApplyStages:
                       "client.host.write_file, which this Hyper-V client "
                       "does not offer; {} or later is required."
                       ).format(FILE_TRANSFER_INTEROP_RELEASE)
+        elif not client_can_delete_host_files(client=self._client):
+            # D49: the ISO can hold the minted VPN auth key; a client that
+            # cannot delete it on destroy is refused (secure default).
+            rtnval = ("Linux bootstrap writes a cloud-init cidata ISO "
+                      "(which can hold the VPN auth key) to the Hyper-V "
+                      "host, and destroy removes it with "
+                      "client.host.delete_file, which this Hyper-V client "
+                      "does not offer; {} or later is required."
+                      ).format(HOST_DELETE_INTEROP_RELEASE)
         return rtnval
 
     def _record_vpn(self, *, instance: Any,

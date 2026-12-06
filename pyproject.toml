@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-provisioning"
-version = "1.5.0"
+version = "1.6.0"
 description = "Code Craft AI - Provisioning Package"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -59,7 +59,7 @@ hypervisors = [
     "codecraftai-interop-kubernetes>=1.4.0,<2.0.0",
     "codecraftai-interop-libvirt>=1.4.0,<2.0.0",
     "codecraftai-interop-xen>=1.4.0,<2.0.0",
-    "codecraftai-interop-hyperv>=1.4.0,<2.0.0",
+    "codecraftai-interop-hyperv>=1.5.0,<2.0.0",
 ]
 
 [project.urls]
