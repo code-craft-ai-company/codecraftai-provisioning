@@ -20,8 +20,9 @@ The venue implements the five-verb `CloudProvisioner` lifecycle —
   boot VHDX → `New-VM` → processor/memory sizing → data VHDX attach →
   network adapter → `Set-VM -Notes` → cloud-init ISO mount → `Start-VM`.
   Idempotent: `apply ∘ apply` makes no further mutating calls.
-* **destroy** — `Stop-VM -Force` → `Remove-VM` → VHDX deletion →
-  `Remove-VMSwitch` for run-owned switches, then VPN device cleanup.
+* **destroy** — `Stop-VM -Force` → `Remove-VM` → boot VHDX and cidata ISO
+  deletion → data VHDX deletion → VPN device cleanup → `Remove-VMSwitch`
+  for run-owned switches.
 * **inventory** — enumerates run-id-owned VMs using KVP-reported IPs.
 
 ## Mapping Table
@@ -59,10 +60,42 @@ to `<iso_root>\<name>-cidata.iso` on the host with `host.write_file`, then
 attached as a DVD drive. For a Windows guest `SetupComplete.cmd` is written
 into the boot VHDX with `vhdx.inject_file` while the VM is still off. Both
 need codecraftai-interop-hyperv 1.4.0 or later; validate refuses an older
-client for an instance that needs them. If delivery fails, the new VM and
-its boot VHDX are removed and the error is raised, so a re-apply creates it
-again. The cidata ISO stays on the host after destroy (the client has no
-host-side delete yet).
+client for an instance that needs them. If delivery fails, the new VM, its
+boot VHDX and its cidata ISO are removed and the delivery error is raised,
+so a re-apply creates it again. A cleanup step that fails during this
+rollback is logged and does not replace the delivery error.
+
+The cidata ISO holds the cloud-init user-data, which can include the minted
+VPN auth key, so the venue deletes it with `host.delete_file`
+(codecraftai-interop-hyperv 1.5.0 or later; validate refuses an older
+client for an instance that gets an ISO):
+
+* **destroy** deletes `<iso_root>\<name>-cidata.iso` after the VM is
+  removed (an attached ISO is in use). It does this for every VM this run
+  owns, by the `VM.Notes` run marker. Apply also records the ISOs it wrote
+  in the run's ownership record, so a re-run of destroy deletes an ISO
+  whose VM an earlier destroy already removed. A recorded name that another
+  VM now carries is left alone. A missing file is not an error, so a
+  second destroy is safe. A failed delete is reported like any other
+  destroy step: the rest of the teardown still runs and destroy raises
+  `ProvisioningDestroyError` naming the `cidata iso <name>` step.
+* The ISO path is always built by the same helper that writes it, and only
+  from a VM name that is a plain file name. A name with a path separator,
+  `:` or another character Windows forbids is refused and never turned
+  into a path.
+
+### What the host can see during the upload
+
+With interop-hyperv 1.5.0, `host.write_file` and `vhdx.inject_file` send
+the ISO / `SetupComplete.cmd` bytes on the runner's standard input when the
+runner that provisioning is given declares
+`RunnerCapabilities(private_stdin=True)`. Then the content (including the
+VPN auth key) is not on any command line. Provisioning does nothing extra
+for this: it depends only on the runner passed to the `HypervClient`. With
+a runner that does not declare `private_stdin`, interop-hyperv keeps the
+1.4.0 path and sends the content as base64 chunks on the PowerShell command
+line. With a remote SSH runner a chunk can then briefly appear in the
+host's process list, and a runner that logs its argv logs the chunks.
 
 ## Live runs
 

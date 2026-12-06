@@ -13,6 +13,7 @@ __credits__ = []
 
 
 import inspect
+import logging
 import tempfile
 
 from pathlib import Path
@@ -37,14 +38,19 @@ from ccai.provisioning.venues.hyperv.hvcloudinitrenderer import (
 from ccai.provisioning.state.provisioningstatestore import (
     ProvisioningStateStore
 )
+from ccai.provisioning.provisioningdestroyerror import (
+    ProvisioningDestroyError
+)
 from ccai.provisioning.provisioningownershiperror import (
     ProvisioningOwnershipError
 )
+from ccai.provisioning.venues.hyperv.hvapplystages import cidata_iso_path
 from ccai.provisioning.venues.hyperv.hverrors import HvValidationError
 from ccai.provisioning.venues.hyperv.hvnotestranslator import (
     HvNotesTranslator
 )
 from ccai.provisioning.venues.hyperv.hvhostconfig import HvHostConfig
+from ccai.provisioning.venues.hyperv.hvresolver import HvResolver
 
 from ccai.provisioning.venues.hyperv.hypervcloudprovisioner import (
     HypervCloudProvisioner
@@ -148,6 +154,88 @@ class _FailingHostWrite:
                    aspects: Any = None) -> None:
         raise HypervCmdletError("write_file failed: Access is denied.",
                                 exit_code=1)
+
+
+class _HostWithoutDelete:
+    """
+        A host API group shaped like interop-hyperv 1.4.0: ``write_file``
+        but no ``delete_file``.
+    """
+
+    def __init__(self, *, inner: Any) -> None:
+        self._inner = inner
+        return
+
+    def write_file(self, *, path: str, content: bytes,
+                   aspects: Any = None) -> None:
+        self._inner.write_file(path=path, content=content, aspects=aspects)
+        return
+
+
+class _FailingHostDelete:
+    """
+        A host API group whose ``write_file`` works and whose
+        ``delete_file`` fails the way interop-hyperv reports a host failure
+        (until ``healed`` is set).
+    """
+
+    def __init__(self, *, inner: Any) -> None:
+        self._inner = inner
+        self.healed = False
+        self.attempts: List[str] = []
+        return
+
+    def write_file(self, *, path: str, content: bytes,
+                   aspects: Any = None) -> None:
+        self._inner.write_file(path=path, content=content, aspects=aspects)
+        return
+
+    def delete_file(self, *, path: str, aspects: Any = None) -> bool:
+        self.attempts.append(path)
+        if self.healed is True:
+            return self._inner.delete_file(path=path, aspects=aspects)
+        raise HypervCmdletError("delete_file failed: Access is denied.",
+                                exit_code=1)
+
+
+class _FailingDvdAdapters:
+    """
+        An adapters API group whose ``add_vm_dvd_drive`` fails; every other
+        call goes to the mock.
+    """
+
+    def __init__(self, *, inner: Any) -> None:
+        self._inner = inner
+        return
+
+    def __getattr__(self, name: str) -> Any:
+        rtnval = getattr(self._inner, name)
+        return rtnval
+
+    def add_vm_dvd_drive(self, *, name: str, iso_path: str,
+                         aspects: Any = None) -> None:
+        raise HypervCmdletError("Add-VMDvdDrive failed: the device is busy.",
+                                exit_code=1)
+
+
+class _LogCapture(logging.Handler):
+    """
+        Collects the formatted records logged while attached.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.WARNING)
+        self.messages: List[str] = []
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+        return
+
+
+_ISO_PATH = "C:\\ccai\\isos\\vm-app-cidata.iso"
+
+_RESOLVER = HvResolver(image_root=HvHostConfig(host="hv-host").image_root)
 
 
 class _Recorder:
@@ -544,3 +632,290 @@ def test_myt082_real_host_bootstrap_delivery():
                     "OpenSSH) with Linux and sysprepped Windows parent "
                     "VHDXs; the unit suite covers delivery with a mock "
                     "client.")
+
+
+def test_d49_venue_call_matches_interop_hyperv_delete_file():
+    """
+        D49: the keyword-only parameters the venue passes exist on the real
+        interop-hyperv 1.5.0 HostGroup.delete_file.
+    """
+    params = inspect.signature(HostGroup.delete_file).parameters
+    for name in ("path", "aspects"):
+        assert name in params, name
+        assert params[name].kind is inspect.Parameter.KEYWORD_ONLY
+    return
+
+
+def test_d49_destroy_deletes_the_cidata_iso_apply_wrote():
+    """
+        D49: destroy deletes the cidata ISO from the path apply wrote it
+        to (and attached), after the VM is removed.
+    """
+    client = MockHypervClient()
+    log: List[Dict[str, Any]] = []
+    for group in ("host", "vms"):
+        setattr(client, group, _Recorder(inner=getattr(client, group),
+                                         log=log, group=group))
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    prov.apply(aspects=_aspects())
+    assert _ISO_PATH in client.host_files
+
+    prov.destroy(aspects=_aspects(confirm=True))
+    assert _ISO_PATH not in client.host_files
+    written = [e["kwargs"]["path"] for e in log
+               if e["call"] == "host.write_file"]
+    deleted = [e["kwargs"]["path"] for e in log
+               if e["call"] == "host.delete_file"]
+    assert deleted == written == [_ISO_PATH]
+    order = [e["call"] for e in log
+             if e["call"] in ("vms.remove_vm", "host.delete_file")]
+    assert order == ["vms.remove_vm", "host.delete_file"], order
+    return
+
+
+def test_d49_second_destroy_is_safe():
+    """
+        D49: a second destroy finds no ISO (delete_file returns False) and
+        raises nothing.
+    """
+    client = MockHypervClient()
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    prov.apply(aspects=_aspects())
+    prov.destroy(aspects=_aspects(confirm=True))
+    prov.destroy(aspects=_aspects(confirm=True))
+    assert client.calls["delete_file"] == 1
+    return
+
+
+def test_d49_iso_delete_failure_is_reported_and_cleanup_continues():
+    """
+        D49: a failed ISO delete is a destroy-sweep failure: the rest of
+        the teardown (boot VHDX, switch) still runs and destroy raises
+        ProvisioningDestroyError naming the ISO step.
+    """
+    client = MockHypervClient()
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    prov.apply(aspects=_aspects())
+    client.host = _FailingHostDelete(inner=client.host)
+
+    with testbase.raises(ProvisioningDestroyError) as caught:
+        prov.destroy(aspects=_aspects(confirm=True))
+    steps = [step for step, _ in caught.exception.failures]
+    assert steps == ["cidata iso vm-app"], steps
+    assert isinstance(caught.exception.failures[0][1], HypervCmdletError)
+    assert "vm-app" not in client.vms_state
+    assert [p for p in client.vhdx_state if p.endswith("-boot.vhdx")] == []
+    assert "lab-net" not in client.switches_state
+    return
+
+
+def test_d49_destroy_rerun_deletes_the_recorded_iso_after_the_vm_is_gone():
+    """
+        D49: when an earlier destroy removed the VM but failed on the ISO,
+        a re-run (fresh provisioner, same state store) still deletes the
+        ISO from the run's ownership record.
+    """
+    client = MockHypervClient()
+    failing = _FailingHostDelete(inner=client.host)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = ProvisioningStateStore(root=Path(tmp))
+        _provisioner(client=client, spec=make_basic_spec(),
+                     state_store=store).apply(aspects=_aspects())
+        client.host = failing
+        with testbase.raises(ProvisioningDestroyError):
+            _provisioner(client=client, spec=make_basic_spec(),
+                         state_store=store).destroy(
+                aspects=_aspects(confirm=True))
+        assert "vm-app" not in client.vms_state
+        assert _ISO_PATH in client.host_files
+
+        failing.healed = True
+        _provisioner(client=client, spec=None, state_store=store).destroy(
+            aspects=_aspects(confirm=True))
+    assert _ISO_PATH not in client.host_files
+    return
+
+
+def test_d49_recorded_iso_is_left_when_another_vm_now_has_the_name():
+    """
+        D49 (run ownership): a recorded ISO whose VM name now belongs to
+        another run's VM is not deleted on a re-run.
+    """
+    client = MockHypervClient()
+    failing = _FailingHostDelete(inner=client.host)
+    with tempfile.TemporaryDirectory() as tmp:
+        store = ProvisioningStateStore(root=Path(tmp))
+        _provisioner(client=client, spec=make_basic_spec(),
+                     state_store=store).apply(aspects=_aspects())
+        client.host = failing
+        with testbase.raises(ProvisioningDestroyError):
+            _provisioner(client=client, spec=make_basic_spec(),
+                         state_store=store).destroy(
+                aspects=_aspects(confirm=True))
+        client.seed_vm(name="vm-app", notes=HvNotesTranslator().encode(
+            neutral_tags=None, run_id="other-run"))
+
+        failing.healed = True
+        failing.attempts.clear()
+        _provisioner(client=client, spec=None, state_store=store).destroy(
+            aspects=_aspects(confirm=True))
+    assert failing.attempts == []
+    assert _ISO_PATH in client.host_files
+    assert "vm-app" in client.vms_state
+    return
+
+
+def test_d49_destroy_leaves_another_runs_iso():
+    """
+        D49 (run ownership): the ISO of a VM this run does not own is not
+        touched by destroy.
+    """
+    client = MockHypervClient()
+    other_iso = "C:\\ccai\\isos\\vm-other-cidata.iso"
+    client.seed_vm(name="vm-other", notes=HvNotesTranslator().encode(
+        neutral_tags=None, run_id="other-run"))
+    client.host_files[other_iso] = b"other run's user-data"
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    prov.apply(aspects=_aspects())
+    prov.destroy(aspects=_aspects(confirm=True))
+    assert other_iso in client.host_files
+    assert "vm-other" in client.vms_state
+    return
+
+
+@testbase.parametrize("name", ["..\\evil", "a/b", "C:x", "vm\nx", "",
+                               "vm*", "vm|x"])
+def test_d49_cidata_iso_path_refuses_a_name_that_is_not_a_file_name(name):
+    """
+        D49: the ISO path is never built from a name that could leave
+        iso_root.
+    """
+    with testbase.raises(HvValidationError):
+        cidata_iso_path(resolver=_RESOLVER, host_config=HvHostConfig(
+            host="hv-host"), instance_name=name)
+    return
+
+
+def test_d49_cidata_iso_path_is_under_iso_root():
+    """
+        D49: the ISO lives in iso_root as <name>-cidata.iso.
+    """
+    path = cidata_iso_path(resolver=_RESOLVER,
+                           host_config=HvHostConfig(host="hv-host"),
+                           instance_name="vm-app")
+    assert path == _ISO_PATH
+    return
+
+
+def test_d49_destroy_never_deletes_by_an_unsafe_vm_name():
+    """
+        D49: an owned VM whose host-side name is not a plain file name gets
+        no ISO delete; the refusal is reported as a sweep failure.
+    """
+    client = MockHypervClient()
+    log: List[Dict[str, Any]] = []
+    client.host = _Recorder(inner=client.host, log=log, group="host")
+    client.seed_vm(name="..\\evil", notes=HvNotesTranslator().encode(
+        neutral_tags=None, run_id="hvrun01"))
+    prov = _provisioner(client=client, spec=None)
+    with testbase.raises(ProvisioningDestroyError) as caught:
+        prov.destroy(aspects=_aspects(confirm=True))
+    steps = [step for step, _ in caught.exception.failures]
+    assert steps == ["cidata iso ..\\evil"], steps
+    assert [e for e in log if e["call"] == "host.delete_file"] == []
+    return
+
+
+def test_d49_failed_dvd_attach_deletes_the_iso():
+    """
+        D49: when Add-VMDvdDrive fails, the rollback removes the VM, its
+        boot VHDX and the ISO just written; the attach error is raised.
+    """
+    client = MockHypervClient()
+    client.adapters = _FailingDvdAdapters(inner=client.adapters)
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    with testbase.raises(HypervCmdletError) as caught:
+        prov.apply(aspects=_aspects())
+    assert "Add-VMDvdDrive" in str(caught.exception)
+    assert "vm-app" not in client.vms_state
+    assert [p for p in client.vhdx_state if p.endswith("-boot.vhdx")] == []
+    assert _ISO_PATH not in client.host_files
+    return
+
+
+def test_d49_rollback_iso_delete_failure_keeps_the_delivery_error():
+    """
+        D49: when the rollback cannot delete the ISO, the delivery error is
+        still the one raised and the delete failure is logged.
+    """
+    client = MockHypervClient()
+    client.adapters = _FailingDvdAdapters(inner=client.adapters)
+    client.host = _FailingHostDelete(inner=client.host)
+    capture = _LogCapture()
+    stage_logger = logging.getLogger(
+        "ccai.provisioning.venues.hyperv.hvapplystages")
+    stage_logger.addHandler(capture)
+    try:
+        prov = _provisioner(client=client, spec=make_basic_spec())
+        with testbase.raises(HypervCmdletError) as caught:
+            prov.apply(aspects=_aspects())
+    finally:
+        stage_logger.removeHandler(capture)
+    assert "Add-VMDvdDrive" in str(caught.exception)
+    assert client.host.attempts == [_ISO_PATH]
+    assert [m for m in capture.messages
+            if "cidata ISO" in m and "Access is denied" in m] != [], \
+        capture.messages
+    assert "vm-app" not in client.vms_state
+    return
+
+
+def test_d49_windows_delivery_failure_tries_no_iso_delete():
+    """
+        D49: a Windows guest gets no cidata ISO, so its rollback deletes
+        none.
+    """
+    client = MockHypervClient()
+    failing = _FailingHostDelete(inner=client.host)
+    client.host = failing
+
+    def _broken_inject(**kwargs: Any) -> None:
+        raise HypervCmdletError("Mount-VHD failed.", exit_code=1)
+
+    client.vhdx.inject_file = _broken_inject
+    prov = _provisioner(client=client, spec=_windows_spec(),
+                        vpn_control_plane=FakeVpnControlPlane())
+    with testbase.raises(HypervCmdletError):
+        prov.apply(aspects=_aspects())
+    assert failing.attempts == []
+    assert "vm-win" not in client.vms_state
+    return
+
+
+def test_d49_linux_bootstrap_without_host_delete_fails_validate():
+    """
+        D49: a client with host.write_file but no host.delete_file (older
+        than interop-hyperv 1.5.0) is refused at validate for an instance
+        that gets a cidata ISO, naming the method and the release.
+    """
+    client = MockHypervClient()
+    client.host = _HostWithoutDelete(inner=client.host)
+    prov = _provisioner(client=client, spec=make_basic_spec())
+    with testbase.raises(HvValidationError) as caught:
+        prov.validate(aspects=_aspects())
+    message = str(caught.exception)
+    assert "vm-app" in message
+    assert "host.delete_file" in message
+    assert "codecraftai-interop-hyperv 1.5.0" in message
+    return
+
+
+def test_d49_real_host_cidata_iso_is_deleted():
+    """
+        D49 on a real Hyper-V host: destroy removes <iso_root>\\<name>-
+        cidata.iso after Remove-VM; a re-run of destroy is clean; a failed
+        Add-VMDvdDrive leaves no ISO behind.
+    """
+    raise SkipError("Needs a real Hyper-V host (pwsh over WinRM or "
+                    "OpenSSH) and codecraftai-interop-hyperv 1.5.0; the "
+                    "unit suite covers the deletes with a mock client.")

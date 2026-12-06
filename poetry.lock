@@ -482,14 +482,14 @@ files = [
 
 [[package]]
 name = "codecraftai-foundations"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - Foundations Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main", "dev"]
 files = [
-    {file = "codecraftai_foundations-1.3.0-py3-none-any.whl", hash = "sha256:62cfa130db696b116887fd40b9e34b64747e0af7c1d7b7e43255048d3d6f1a66"},
-    {file = "codecraftai_foundations-1.3.0.tar.gz", hash = "sha256:34483711ae1c6c50814e06f33f8a4c75004714469ad6cacacb0d84637edda70d"},
+    {file = "codecraftai_foundations-1.4.0-py3-none-any.whl", hash = "sha256:ea9fd6ce6d8d892de445f96e6a2f2455e7aafb054d204bb4fbb16251ad43352c"},
+    {file = "codecraftai_foundations-1.4.0.tar.gz", hash = "sha256:362d71ea3bd60c1ee2443e3d1ab7a853fec19ed0d554deebfe3262ea95f2be84"},
 ]
 
 [[package]]
@@ -545,19 +545,19 @@ rpyc = ">=6.0.1,<7.0.0"
 
 [[package]]
 name = "codecraftai-interop-hyperv"
-version = "1.4.0"
+version = "1.5.0"
 description = "Code Craft AI - Hyper-V interop client"
 optional = true
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 markers = "extra == \"hypervisors\""
 files = [
-    {file = "codecraftai_interop_hyperv-1.4.0-py3-none-any.whl", hash = "sha256:4e8d5be3990fdd062b3e372b9b1f50fb23ea5e06c0e06d10ae7c609ee9381a3c"},
-    {file = "codecraftai_interop_hyperv-1.4.0.tar.gz", hash = "sha256:acd733da1412a146082a643f081c1f9d513a8e93bff46ca24a1c1b57412440b8"},
+    {file = "codecraftai_interop_hyperv-1.5.0-py3-none-any.whl", hash = "sha256:d1042e3abb512815020a21032ed9a1d51f90fa13ba72863e7a268c510417428e"},
+    {file = "codecraftai_interop_hyperv-1.5.0.tar.gz", hash = "sha256:ac56dca524465386e53a8633fb247d634eb1d3e2c726126ebbf8b0939935e771"},
 ]
 
 [package.dependencies]
-codecraftai-foundations = ">=1.0.0,<2.0.0"
+codecraftai-foundations = ">=1.4.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-interop-kubernetes"
@@ -1465,4 +1465,4 @@ hypervisors = ["codecraftai-interop-hyperv", "codecraftai-interop-kubernetes", "
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "721878ba512d01efd3613ce670489510d0eb9a99c9b46bef0a84c567deeb3bea"
+content-hash = "ca8d15b9c1d8063f21118c0a965cbea06d5ae006c04ff1ec1001a20d6574294e"

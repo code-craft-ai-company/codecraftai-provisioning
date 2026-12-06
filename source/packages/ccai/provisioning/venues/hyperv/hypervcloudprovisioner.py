@@ -161,6 +161,8 @@ class HypervCloudProvisioner(CloudProvisioner):
         self._last_vpn_records: List[Dict[str, Any]] = []
         self._last_created_networks: List[str] = []
         self._last_created_volumes: List[str] = []
+        # D49: VMs whose cidata ISO an apply of this run wrote to the host.
+        self._last_created_cidata: List[str] = []
         return
 
     # ------------------------------------------------------------------
@@ -402,11 +404,12 @@ class HypervCloudProvisioner(CloudProvisioner):
         switch_state = self._apply_stages.apply_switches(
             spec=spec, run_id=run_id, created=created, skipped=skipped,
             aspects=runner)
+        cidata_written: List[str] = []
         self._apply_stages.apply_vms(
             spec=spec, run_id=run_id, switch_state=switch_state,
             created=created, updated=updated, skipped=skipped,
             vpn_records=vpn_records, vpn_authkeys=vpn_authkeys,
-            aspects=runner)
+            aspects=runner, cidata_written=cidata_written)
 
         self._last_vpn_records = vpn_records
 
@@ -423,6 +426,11 @@ class HypervCloudProvisioner(CloudProvisioner):
             elif resource.kind == "volume":
                 if resource.name not in self._last_created_volumes:
                     self._last_created_volumes.append(resource.name)
+        # D49: the cidata ISOs written, so a destroy that finds the VM
+        # already gone still deletes the ISO (it can hold the VPN key).
+        for name in cidata_written:
+            if name not in self._last_created_cidata:
+                self._last_created_cidata.append(name)
         self._save_ownership(run_id=run_id)
 
 
@@ -445,15 +453,18 @@ class HypervCloudProvisioner(CloudProvisioner):
         run_id = self._run_id(aspects=aspects)
         runner = self._runner_aspects(aspects=aspects)
         networks, volumes = self._owned_networks_and_volumes(run_id=run_id)
+        cidata = self._owned_cidata(run_id=run_id)
         self._destroy_stages.destroy(
             spec=self._spec, run_id=run_id,
             vpn_records=self._last_vpn_records,
             vpn_control_plane=self._vpn_control_plane, aspects=runner,
-            created_networks=networks, created_volumes=volumes)
+            created_networks=networks, created_volumes=volumes,
+            created_cidata=cidata)
         # The sweep raised if anything failed; forget the record only after
         # a clean teardown.
         self._last_created_networks = []
         self._last_created_volumes = []
+        self._last_created_cidata = []
         self._save_ownership(run_id=run_id, clear=True)
         return
 
@@ -592,9 +603,32 @@ class HypervCloudProvisioner(CloudProvisioner):
         rtnval = (networks, volumes)
         return rtnval
 
+    def _owned_cidata(self, *, run_id: str) -> List[str]:
+        """
+            Merge the in-memory record of the VMs whose cidata ISO this run
+            wrote with the persisted one (D49).  A record written before
+            this field existed has no ``cidata`` key and contributes
+            nothing.
+
+            :param run_id: The provisioning run identifier.
+
+            :returns: The VM names.
+        """
+        names = list(self._last_created_cidata)
+        path = self._ownership_path(run_id=run_id)
+        if path is not None and path.exists():
+            with open(str(path), "r", encoding="utf-8") as fh:
+                document = json.load(fh)
+            for name in document.get("cidata", []):
+                if isinstance(name, str) and name not in names:
+                    names.append(name)
+        rtnval = names
+        return rtnval
+
     def _save_ownership(self, *, run_id: str, clear: bool = False) -> None:
         """
-            Persist the switches / data disks this run owns (MYT-420).
+            Persist the switches / data disks this run owns (MYT-420) and
+            the VMs whose cidata ISO it wrote (D49).
 
             :param run_id: The provisioning run identifier.
             :param clear: Write an empty record (after a clean destroy).
@@ -606,12 +640,14 @@ class HypervCloudProvisioner(CloudProvisioner):
             return
         networks: List[str] = []
         volumes: List[str] = []
+        cidata: List[str] = []
         if clear is not True:
             networks, volumes = self._owned_networks_and_volumes(
                 run_id=run_id)
+            cidata = self._owned_cidata(run_id=run_id)
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         document = {"run_id": run_id, "networks": sorted(networks),
-                    "volumes": sorted(volumes)}
+                    "volumes": sorted(volumes), "cidata": sorted(cidata)}
         write_tmp_then_rename(path=path,
                               content=json.dumps(document, indent=2))
         return
