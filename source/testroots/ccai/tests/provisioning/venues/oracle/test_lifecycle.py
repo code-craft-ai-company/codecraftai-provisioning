@@ -31,6 +31,7 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
     PlannedActionIntent
 )
 from ccai.provisioning.model.cloud.preemptionpolicy import PreemptionPolicy
+from ccai.provisioning.venues.oracle.ocierrors import OciValidationError
 from ccai.provisioning.venues.oracle.oraclecloudprovisioner import (
     OracleCloudProvisioner
 )
@@ -112,11 +113,12 @@ def test_apply_with_vpn_join_injects_user_data(venue, credential,
     """
         Instances with vpn_join carry base64-encoded cloud-init user-data
         in metadata["user_data"] containing the tailscale bring-up reference.
+        (A vpn_join needs a control plane to mint its key since MYT-076.)
     """
     spec = basic_spec(with_vpn=True)
     provisioner, fakes = _new_provisioner(
         venue=venue, credential=credential, region_config=region_config,
-        spec=spec,
+        spec=spec, vpn_control_plane=_RecordingVPN(),
     )
     provisioner.apply(aspects=aspects)
 
@@ -155,9 +157,11 @@ def test_destroy_tears_down_instances_before_cluster_network(
     """
         Teardown ordering: RDMA instances sit on the cluster network, so
         destroy must terminate the compute instances before tearing down
-        the RDMA cluster network they belong to.
+        the RDMA cluster network they belong to.  (apply refuses OCI_RDMA
+        since MYT-167; the ordering still matters for cluster networks left
+        by earlier releases.)
     """
-    spec = rdma_spec(member_count=3)
+    spec = basic_spec()
     provisioner, fakes = _new_provisioner(
         venue=venue, credential=credential, region_config=region_config,
         spec=spec,
@@ -169,14 +173,16 @@ def test_destroy_tears_down_instances_before_cluster_network(
     original_compute_destroy = provisioner._compute_mgr.destroy
     original_cluster_destroy = provisioner._cluster_mgr.destroy
 
-    def _spy_compute_destroy(*, run_id, aspects):
+    def _spy_compute_destroy(*, run_id, aspects, **kwargs):
         call_order.append("instances")
-        rtnval = original_compute_destroy(run_id=run_id, aspects=aspects)
+        rtnval = original_compute_destroy(run_id=run_id, aspects=aspects,
+                                          **kwargs)
         return rtnval
 
-    def _spy_cluster_destroy(*, run_id, aspects):
+    def _spy_cluster_destroy(*, run_id, aspects, **kwargs):
         call_order.append("cluster_network")
-        rtnval = original_cluster_destroy(run_id=run_id, aspects=aspects)
+        rtnval = original_cluster_destroy(run_id=run_id, aspects=aspects,
+                                          **kwargs)
         return rtnval
 
     provisioner._compute_mgr.destroy = _spy_compute_destroy
@@ -236,29 +242,25 @@ def test_gpu_shape_resolution(venue, credential, region_config,
     return
 
 
-def test_rdma_cluster_network_grouping(venue, credential, region_config,
-                                       aspects) -> None:
+def test_rdma_group_is_refused_before_anything_is_created(
+        venue, credential, region_config, aspects) -> None:
     """
-        N RDMA-grouped instances yield exactly one cluster network.
+        MYT-167 (D42): an OCI_RDMA group is refused by apply until
+        restclient-oracle offers Compute Clusters; the cluster-network route
+        launched every member twice.  Nothing is created.
     """
     spec = rdma_spec(member_count=3)
     provisioner, fakes = _new_provisioner(
         venue=venue, credential=credential, region_config=region_config,
         spec=spec,
     )
-    provisioner.apply(aspects=aspects)
+    with testbase.raises(OciValidationError) as caught:
+        provisioner.apply(aspects=aspects)
 
-    cluster_mgmt = fakes["compute_management"]
-    assert len(cluster_mgmt.cluster_networks) == 1
-    cluster = cluster_mgmt.cluster_networks[0]
-    pool = cluster.instance_pools[0]
-    assert pool.size == 3
-
-    # Every launched instance carries the cluster network id.
-    compute = fakes["compute"]
-    cluster_ids = {i.compute_cluster_id for i in compute.instances}
-    assert len(cluster_ids) == 1
-    assert None not in cluster_ids
+    assert "Compute Clusters" in str(caught.exception)
+    assert len(fakes["compute_management"].cluster_networks) == 0
+    assert len(fakes["compute"].instances) == 0
+    assert len(fakes["virtual_network"].vcns) == 0
     return
 
 
@@ -409,6 +411,16 @@ class _RecordingVPN:
         self.deleted_ids: list = []
         self.minted_authkey: str = "tskey-test"
         return
+
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects=None):
+        """
+            Hand out the fixed test auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
 
     def delete_device(self, *, device_id: str, aspects) -> None:
         """

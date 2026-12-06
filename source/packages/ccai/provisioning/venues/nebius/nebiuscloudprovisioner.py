@@ -37,6 +37,7 @@ from ccai.provisioning.model.cloud.acceleratornotofferederror import (
     AcceleratorNotOfferedOnVenueError
 )
 
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
 from ccai.provisioning.venues.nebius.nebiusapplystages import (
     NebiusApplyStages
 )
@@ -52,6 +53,7 @@ from ccai.provisioning.venues.nebius.nebiusinventory import (
 from ccai.provisioning.venues.nebius.nebiuslabeltranslator import (
     NebiusLabelTranslator
 )
+from ccai.provisioning.venues.nebius.nebiusownership import sg_references
 from ccai.provisioning.venues.nebius.nebiusplanbuilder import (
     NebiusPlanBuilder
 )
@@ -63,6 +65,14 @@ from ccai.provisioning.venues.nebius.nebiususerdatarenderer import (
 
 
 # Neutral interconnect kinds that map onto a Nebius GPU Cluster.
+# Instance security groups are refused until restclient-nebius can attach a
+# group to a VM network interface (NebiusVmSpec has no field for it; D42 P4,
+# upstream follow-up).
+_INSTANCE_SG_UNSUPPORTED = (
+    "Nebius instance security_groups are not supported yet: "
+    "codecraftai-restclient-nebius cannot attach a security group to a VM "
+    "network interface. Remove security_groups from the instance.")
+
 _IB_INTERCONNECT_KINDS = frozenset({
     "INFINIBAND_HDR", "INFINIBAND_NDR", "INFINIBAND_XDR",
 })
@@ -230,6 +240,55 @@ class NebiusCloudProvisioner(CloudProvisioner):
                     ),
                 })
 
+        # References between declared resources (apply raises on the same
+        # condition when validate was skipped).
+        network_names = set(net.name for net in spec.networks)
+        subnet_names = set(subnet.name for subnet in spec.subnets)
+        sg_names = set(sg.name for sg in spec.security_groups)
+        keypair_names = set(kp.name for kp in spec.keypairs)
+        instance_names = set(inst.name for inst in spec.instances)
+        for sg in spec.security_groups:
+            if sg.network not in network_names:
+                errors.append({
+                    "resource": sg.name,
+                    "error": ("Security group references unknown network: "
+                              "{}.").format(sg.network),
+                })
+            for referenced in sg_references(sg=sg):
+                if referenced not in sg_names:
+                    errors.append({
+                        "resource": sg.name,
+                        "error": ("Security rule references unknown "
+                                  "security group: {}.").format(referenced),
+                    })
+        for instance in spec.instances:
+            if instance.subnet not in subnet_names:
+                errors.append({
+                    "resource": instance.name,
+                    "error": "Instance references unknown subnet: {}.".format(
+                        instance.subnet),
+                })
+            if instance.keypair is not None and \
+                    instance.keypair not in keypair_names:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("Instance references unknown key pair: "
+                              "{}.").format(instance.keypair),
+                })
+            if len(instance.security_groups or []) > 0:
+                errors.append({
+                    "resource": instance.name,
+                    "error": _INSTANCE_SG_UNSUPPORTED,
+                })
+        for vol in spec.volumes:
+            if vol.attached_to is not None and \
+                    vol.attached_to not in instance_names:
+                errors.append({
+                    "resource": vol.name,
+                    "error": ("Volume attached_to references unknown "
+                              "instance: {}.").format(vol.attached_to),
+                })
+
         # Per-instance: accelerator resolution + IB-platform compatibility.
         for instance in spec.instances:
             accelerators = instance.accelerators if instance.accelerators is not None else []
@@ -349,8 +408,26 @@ class NebiusCloudProvisioner(CloudProvisioner):
             )
             raise ConfirmationRequiredError(err_msg)
 
+        # Refuse before anything is created (apply may run without
+        # validate): the groups could not be attached to the VMs.
+        sg_instances = [inst.name for inst in spec.instances
+                        if len(inst.security_groups or []) > 0]
+        if len(sg_instances) > 0:
+            err_msg_lines = [_INSTANCE_SG_UNSUPPORTED]
+            err_msg_lines.append("INSTANCES: {}".format(
+                ", ".join(sg_instances)))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise NebiusValidationError(err_msg)
+
         created: List[ProvisionedResource] = []
         skipped: List[str] = []
+
+        # Mint one auth key per VPN-joined instance before anything is
+        # created: a vpn_join without a control plane fails here (no
+        # empty-key placeholder).
+        authkeys = mint_vpn_authkeys(instances=spec.instances,
+                                     vpn_control_plane=self._vpn_control_plane,
+                                     aspects=aspects)
 
         network_state = self._apply_stages.apply_network_and_security(
             spec=spec, run_id=run_id, aspects=aspects,
@@ -360,7 +437,8 @@ class NebiusCloudProvisioner(CloudProvisioner):
 
         compute_state = self._apply_stages.apply_instances_and_disks(
             spec=spec, run_id=run_id, network_state=network_state,
-            authkey_for=self._authkey_for, aspects=aspects,
+            authkey_for=lambda name: authkeys.get(name, ""),
+            aspects=aspects,
         )
         created.extend(compute_state["created"])
         skipped.extend(compute_state["skipped"])
@@ -448,28 +526,6 @@ class NebiusCloudProvisioner(CloudProvisioner):
             "vpn_device_id": device_id,
         })
         return
-
-    def _authkey_for(self, instance_name: str) -> str:
-        """
-            Resolve the VPN auth key for an instance.
-
-            The control plane (when supplied) exposes a minted auth key; in
-            its absence an empty string is used so the cloud-init renderer
-            still produces a deterministic document.
-
-            :param instance_name: Neutral instance name.
-
-            :returns: The auth-key string (possibly empty).
-        """
-        if self._vpn_control_plane is None:
-            rtnval = ""
-            return rtnval
-        candidate = getattr(self._vpn_control_plane, "minted_authkey", None)
-        if candidate is None:
-            rtnval = ""
-            return rtnval
-        rtnval = candidate
-        return rtnval
 
     def _persist_inventory(self, *, run_id: str,
                            created: List[ProvisionedResource],

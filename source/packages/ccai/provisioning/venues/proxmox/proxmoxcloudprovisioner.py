@@ -64,9 +64,10 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
         Proxmox VE is a self-hosted virtualization venue.  This provisioner
         maps the neutral resource model onto Proxmox primitives via the
         ``codecraftai-interop-proxmox`` :class:`ProxmoxClient`: CloudNetwork to
-        a Linux bridge, CloudInstance to a QEMU VM cloned from a template,
-        CloudStorageVolume to a virtual disk, CloudKeyPair to cloud-init SSH
-        keys, and ``VPNJoinSpec`` to an uploaded cloud-init snippet.
+        a pre-provisioned Linux bridge, CloudInstance to a QEMU VM cloned
+        from a template, CloudStorageVolume to a virtual disk, and
+        CloudKeyPair / ``VPNJoinSpec`` / user scripts to a NoCloud seed ISO
+        uploaded as ``iso`` content and attached as a CD.
 
         Proxmox has no object storage and no load balancing, so
         CloudObjectBucket and CloudLoadBalancer are validate-errors; HPC
@@ -83,7 +84,8 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
                  spec: Optional[ProxmoxSpec] = None,
                  resolver: Optional[PveResolver] = None,
                  vpn_control_plane: Optional[Any] = None,
-                 output_root: str = ".output") -> None:
+                 output_root: str = ".output",
+                 iso_storage: str = "local") -> None:
         """
             Construct a ProxmoxCloudProvisioner.
 
@@ -98,6 +100,8 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
                 destroy uses this to de-register VPN devices.
             :param output_root: The output root directory for inventory
                 files.
+            :param iso_storage: The storage (``content`` including ``iso``)
+                that receives each VM's NoCloud seed ISO.
         """
         super().__init__(venue=venue, spec=spec)
         self._credential: ProxmoxApiTokenCredential = credential
@@ -112,8 +116,10 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
         self._plan_builder = PvePlanBuilder(client=client,
                                             resolver=self._resolver)
         self._apply_stages = PveApplyStages(client=client,
-                                            resolver=self._resolver)
-        self._destroy_stages = PveDestroyStages(client=client)
+                                            resolver=self._resolver,
+                                            iso_storage=iso_storage)
+        self._destroy_stages = PveDestroyStages(
+            client=client, apply_stages=self._apply_stages)
         self._inventory = PveInventory(client=client,
                                        output_root=output_root)
 
@@ -172,6 +178,7 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
         self._validate_unsupported(spec=spec, errors=errors,
                                    warnings=warnings)
         self._validate_instances(spec=spec, errors=errors)
+        self._validate_security_groups(spec=spec, errors=errors)
 
         if len(errors) > 0:
             err_msg_lines = [
@@ -287,6 +294,36 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
                 })
         return
 
+    @staticmethod
+    def _validate_security_groups(*, spec: ProxmoxSpec,
+                                  errors: List[Dict[str, Any]]) -> None:
+        """
+            Append errors for security-group rules the VM firewall cannot
+            express: a peer group (``source_sg`` / ``dest_sg``) — the venue
+            writes per-VM rules and has no IP set for another group.
+
+            :param spec: The :class:`ProxmoxSpec`.
+            :param errors: The error accumulator.
+
+            :returns: ``None``.
+        """
+        for sg in spec.security_groups:
+            for rule in getattr(sg, "ingress_rules", None) or []:
+                if getattr(rule, "source_sg", None):
+                    errors.append({
+                        "resource": sg.name,
+                        "error": ("Proxmox VM firewall rules take CIDRs; a "
+                                  "source_sg peer cannot be realised."),
+                    })
+            for rule in getattr(sg, "egress_rules", None) or []:
+                if getattr(rule, "dest_sg", None):
+                    errors.append({
+                        "resource": sg.name,
+                        "error": ("Proxmox VM firewall rules take CIDRs; a "
+                                  "dest_sg peer cannot be realised."),
+                    })
+        return
+
     # ------------------------------------------------------------------
     # Lifecycle: plan
     # ------------------------------------------------------------------
@@ -312,10 +349,10 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
         """
             Apply the spec idempotently.
 
-            Stages: ensure bridges, then clone-from-template each VM,
-            attach disks, render and reference a cloud-init snippet (the M6
-            renderer when the VM carries a ``vpn_join`` spec), tag, and
-            power-on.
+            Stages: check the pre-provisioned bridges, then per VM render
+            the NoCloud seed, clone-from-template, tag, attach disks,
+            upload and attach the seed ISO, put the NIC on its bridge,
+            apply firewall rules and options, and power on.
 
             :param aspects: Aspects controlling apply behaviour.
 

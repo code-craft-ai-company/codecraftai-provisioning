@@ -376,6 +376,16 @@ class FakeEc2Client:
             entry["IpPermissionsEgress"].extend(IpPermissions or [])
         return {"Return": True}
 
+    def revoke_security_group_egress(self, *, GroupId: str = "",
+                                     IpPermissions: Any = None,
+                                     **kwargs: Any) -> Dict[str, Any]:
+        entry = self.security_groups.get(GroupId, None)
+        if entry is not None:
+            for perm in IpPermissions or []:
+                if perm in entry["IpPermissionsEgress"]:
+                    entry["IpPermissionsEgress"].remove(perm)
+        return {"Return": True}
+
     def delete_security_group(self, *, GroupId: str,
                               **kwargs: Any) -> Dict[str, Any]:
         self.security_groups.pop(GroupId, None)
@@ -445,6 +455,11 @@ class FakeEc2Client:
                       NetworkInterfaces: Any = None,
                       **kwargs: Any) -> Dict[str, Any]:
         created: List[Dict[str, Any]] = []
+
+        # Like EC2, a launch through NetworkInterfaces takes its subnet from
+        # the primary interface.
+        if len(SubnetId) == 0 and NetworkInterfaces:
+            SubnetId = NetworkInterfaces[0].get("SubnetId", "")
 
         for _ in range(max(1, int(MinCount))):
             instance_id = self._next_id("i")

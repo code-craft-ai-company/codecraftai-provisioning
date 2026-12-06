@@ -34,6 +34,16 @@ from ccai.provisioning.venues.hetzner.hetzneruserdatarenderer import (
 )
 
 
+#: Hetzner location -> network zone (the zone a cloud subnet is created in).
+HETZNER_NETWORK_ZONES: Dict[str, str] = {
+    "nbg1": "eu-central", "fsn1": "eu-central", "hel1": "eu-central",
+    "ash": "us-east", "hil": "us-west", "sin": "ap-southeast",
+}
+
+#: Neutral protocols Hetzner firewall rules carry; only tcp/udp take a port.
+_PORTED_PROTOCOLS = ("tcp", "udp")
+
+
 def _labels_of(obj: Any) -> Dict[str, str]:
     """
         Read the ``labels`` dict off an hcloud-shaped object.
@@ -121,7 +131,8 @@ class HetznerApplyStages:
     def apply_network_and_firewall(self, *, spec: HetznerSpec,
                                    run_id: str, aspects: Any,
                                    created: List[ProvisionedResource],
-                                   skipped: List[str]
+                                   skipped: List[str],
+                                   location: Optional[str] = None
                                    ) -> Dict[str, ProvisionedResource]:
         """
             Ensure Networks then Firewalls for the spec.
@@ -131,6 +142,8 @@ class HetznerApplyStages:
             :param aspects: ProvisioningAspects.
             :param created: List to append newly created resources to.
             :param skipped: List to append skipped resource names to.
+            :param location: The venue's Hetzner location; picks the network
+                zone of subnets whose ``zone`` is not a Hetzner location.
 
             :returns: A dict with ``"networks"`` and ``"firewalls"`` maps of
                 neutral-name -> live hcloud handle, for the server stage to
@@ -153,6 +166,8 @@ class HetznerApplyStages:
                 network_state[net.name] = resource
                 network_handles[net.name] = existing
                 skipped.append(net.name)
+                self._ensure_subnets(spec=spec, net=net, live=existing,
+                                     location=location)
                 continue
 
             labels = HetznerLabelTranslator.base_labels(
@@ -165,6 +180,8 @@ class HetznerApplyStages:
             network_state[net.name] = resource
             network_handles[net.name] = live
             created.append(resource)
+            self._ensure_subnets(spec=spec, net=net, live=live,
+                                 location=location)
 
         for sg in spec.security_groups:
             existing = self._client.firewalls.get_by_name(name=sg.name)
@@ -252,7 +269,7 @@ class HetznerApplyStages:
                     labels=_labels_of(live))))
 
         instance_state: Dict[str, ProvisionedResource] = {}
-        for inst in spec.instances:
+        for index, inst in enumerate(spec.instances):
             accel_models: List[str] = []
             if inst.accelerators is not None:
                 for entry in inst.accelerators:
@@ -303,11 +320,16 @@ class HetznerApplyStages:
                 arch=inst.image.architecture)
 
             user_data: Optional[str] = None
+            rendered_hostname: Optional[str] = None
             if inst.vpn_join is not None:
-                authkey = authkey_for.get(inst.name, "")
+                # MYT-081: the key is minted per instance before apply; a
+                # missing key is a defect, never an empty placeholder.
+                authkey = authkey_for[inst.name]
+                rendered_hostname = HetznerUserDataRenderer.render_join_hostname(
+                    instance=inst, index=index, run_id=run_id)
                 user_data = HetznerUserDataRenderer.render(
                     instance=inst, authkey=authkey,
-                    rendered_hostname=inst.name)
+                    rendered_hostname=rendered_hostname)
             elif inst.user_data_script is not None:
                 user_data = HetznerUserDataRenderer.render(instance=inst)
 
@@ -362,6 +384,7 @@ class HetznerApplyStages:
                     "instance_name": inst.name,
                     "server_id": _id_of(live_server),
                     "vpn_provider": inst.vpn_join.provider,
+                    "vpn_hostname": rendered_hostname,
                     "vpn_device_id": None,
                 })
 
@@ -383,19 +406,24 @@ class HetznerApplyStages:
                 run_id=run_id, resource_name=vol.name,
                 resource_kind="volume", extra=dict(vol.tags),
                 defaults=self._default_labels)
-            live = self._client.volumes.create(
-                name=vol.name, size=vol.size_gb, labels=labels)
-            live_volume = self._unwrap_volume(result=live)
-
+            # MYT-163: POST /volumes needs exactly one placement.  A volume
+            # declared attached is created beside (and attached to) its
+            # server; any other volume is created in the venue location.
             attached_server_id: Optional[str] = None
             if vol.attached_to is not None:
                 target = instance_state.get(vol.attached_to, None)
                 if target is not None:
                     attached_server_id = target.attributes.get(
                         "server_id", "")
-                    self._client.volumes.attach(
-                        volume=live_volume,
-                        server_id=attached_server_id)
+            if attached_server_id is not None:
+                live = self._client.volumes.create(
+                    name=vol.name, size=vol.size_gb, labels=labels,
+                    server=attached_server_id)
+            else:
+                live = self._client.volumes.create(
+                    name=vol.name, size=vol.size_gb, labels=labels,
+                    location=self._location_object(location=location))
+            live_volume = self._unwrap_volume(result=live)
 
             attrs: Dict[str, Any] = {"volume_id": _id_of(live_volume),
                                      "size_gb": vol.size_gb}
@@ -629,14 +657,171 @@ class HetznerApplyStages:
         rules: List[Dict[str, Any]] = []
         ingress = sg.ingress_rules if sg.ingress_rules is not None else []
         for rule in ingress:
-            port_value = "{}-{}".format(rule.from_port, rule.to_port)
-            if rule.from_port == rule.to_port:
-                port_value = str(rule.from_port)
-            source_cidrs = list(rule.source_cidrs)
-            rules.append({"direction": "in", "protocol": rule.protocol,
-                          "port": port_value, "source_ips": source_cidrs})
+            peers = cls._rule_peers(sg=sg, rule=rule, cidrs=rule.source_cidrs,
+                                    peer_sg=rule.source_sg)
+            for protocol, port_value in cls._rule_protocols(sg=sg, rule=rule):
+                entry: Dict[str, Any] = {"direction": "in",
+                                         "protocol": protocol,
+                                         "source_ips": list(peers)}
+                if port_value is not None:
+                    entry["port"] = port_value
+                rules.append(entry)
+
+        egress = sg.egress_rules if sg.egress_rules is not None else []
+        for rule in egress:
+            peers = cls._rule_peers(sg=sg, rule=rule, cidrs=rule.dest_cidrs,
+                                    peer_sg=rule.dest_sg)
+            for protocol, port_value in cls._rule_protocols(sg=sg, rule=rule):
+                entry = {"direction": "out", "protocol": protocol,
+                         "destination_ips": list(peers)}
+                if port_value is not None:
+                    entry["port"] = port_value
+                rules.append(entry)
         rtnval = rules
         return rtnval
+
+    @classmethod
+    def firewall_rule_errors(cls, *, sg: Any) -> List[str]:
+        """
+            List the rules of a security group Hetzner firewalls cannot carry.
+
+            :param sg: The CloudSecurityGroup.
+
+            :returns: Human-readable problems (empty when every rule maps).
+        """
+        problems: List[str] = []
+        try:
+            cls._firewall_rules_for(sg=sg)
+        except HetznerValidationError as xcpt:
+            problems.append(str(xcpt))
+        rtnval = problems
+        return rtnval
+
+    @classmethod
+    def _rule_protocols(cls, *, sg: Any,
+                        rule: Any) -> List[Tuple[str, Optional[str]]]:
+        """
+            Map a neutral rule's protocol onto Hetzner (protocol, port) pairs.
+
+            Hetzner accepts a ``port`` only for tcp/udp; ``all`` expands to
+            tcp + udp over every port plus icmp.
+
+            :param sg: The owning CloudSecurityGroup (for error text).
+            :param rule: A CloudIngressRule / CloudEgressRule.
+
+            :returns: A list of (protocol, port-or-None) pairs.
+
+            :raises: HetznerValidationError for a protocol Hetzner lacks.
+        """
+        protocol = str(rule.protocol).lower()
+        port_value = "{}-{}".format(rule.from_port, rule.to_port)
+        if rule.from_port == rule.to_port:
+            port_value = str(rule.from_port)
+
+        if protocol in _PORTED_PROTOCOLS:
+            rtnval: List[Tuple[str, Optional[str]]] = [(protocol, port_value)]
+        elif protocol == "icmp":
+            rtnval = [("icmp", None)]
+        elif protocol == "all":
+            rtnval = [("tcp", "1-65535"), ("udp", "1-65535"), ("icmp", None)]
+        else:
+            err_msg_lines = [
+                "Hetzner firewalls support the protocols tcp, udp, icmp and "
+                "all; the rule cannot be expressed."]
+            err_msg_lines.append("SECURITY GROUP: {}".format(sg.name))
+            err_msg_lines.append("PROTOCOL: {}".format(rule.protocol))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise HetznerValidationError(err_msg)
+        return rtnval
+
+    @classmethod
+    def _rule_peers(cls, *, sg: Any, rule: Any, cidrs: Optional[List[str]],
+                    peer_sg: Optional[str]) -> List[str]:
+        """
+            Resolve a neutral rule's peer CIDRs.
+
+            Hetzner firewall rules address peers by IP range only, so a
+            security-group peer cannot be expressed.
+
+            :param sg: The owning CloudSecurityGroup (for error text).
+            :param rule: The neutral rule.
+            :param cidrs: The rule's CIDR list (source or destination).
+            :param peer_sg: The rule's security-group peer, if any.
+
+            :returns: The peer CIDR list.
+
+            :raises: HetznerValidationError for a security-group peer.
+        """
+        if peer_sg is not None and len(peer_sg) > 0:
+            err_msg_lines = [
+                "Hetzner firewall rules address peers by IP range only; a "
+                "security-group peer cannot be expressed."]
+            err_msg_lines.append("SECURITY GROUP: {}".format(sg.name))
+            err_msg_lines.append("PEER GROUP: {}".format(peer_sg))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise HetznerValidationError(err_msg)
+        rtnval = list(cidrs) if cidrs is not None else []
+        return rtnval
+
+    def _ensure_subnets(self, *, spec: HetznerSpec, net: Any, live: Any,
+                        location: Optional[str]) -> None:
+        """
+            Add the spec's subnets of a network that the live network lacks.
+
+            Hetzner servers attach to a network only through a subnet in the
+            zone covering their location (MYT-162).
+
+            :param spec: The HetznerSpec.
+            :param net: The desired CloudNetwork.
+            :param live: The live hcloud network.
+            :param location: The venue's Hetzner location.
+        """
+        live_ranges = set()
+        for live_subnet in (getattr(live, "subnets", None) or []):
+            ip_range = (live_subnet.get("ip_range", None)
+                        if isinstance(live_subnet, dict)
+                        else getattr(live_subnet, "ip_range", None))
+            if ip_range is not None:
+                live_ranges.add(ip_range)
+
+        for subnet in spec.subnets:
+            if subnet.network != net.name or subnet.cidr in live_ranges:
+                continue
+            network_zone = self.network_zone_for(zone=subnet.zone,
+                                                 location=location)
+            # A subnet is part of its network (no own id or labels), so it
+            # is not reported as a separate created resource.
+            self._client.networks.add_subnet(
+                network=live, ip_range=subnet.cidr,
+                network_zone=network_zone, subnet_type="cloud")
+        return
+
+    @staticmethod
+    def network_zone_for(*, zone: Optional[str],
+                         location: Optional[str]) -> str:
+        """
+            Resolve the Hetzner network zone for a subnet.
+
+            :param zone: The subnet's neutral zone: a Hetzner location
+                (``nbg1``) or a network zone (``eu-central``).
+            :param location: The venue's Hetzner location (fallback).
+
+            :returns: The network zone name.
+
+            :raises: HetznerValidationError when neither resolves.
+        """
+        if zone in HETZNER_NETWORK_ZONES.values():
+            rtnval = str(zone)
+            return rtnval
+        for candidate in (zone, location):
+            if candidate in HETZNER_NETWORK_ZONES:
+                rtnval = HETZNER_NETWORK_ZONES[candidate]
+                return rtnval
+        err_msg_lines = ["Cannot resolve a Hetzner network zone for a subnet."]
+        err_msg_lines.append("ZONE: {}".format(zone))
+        err_msg_lines.append("LOCATION: {}".format(location))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise HetznerValidationError(err_msg)
 
     @classmethod
     def _unwrap_server(cls, *, result: Any) -> Any:

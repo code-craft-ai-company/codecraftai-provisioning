@@ -147,12 +147,16 @@ class VcnManager:
         )
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                failures: Optional[List[str]] = None) -> List[str]:
         """
             Destroy every owned VCN for the run.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param failures: Optional list collecting one line per failed
+                             delete; when omitted a failure is skipped as
+                             before.
 
             :returns: List of destroyed VCN OCIDs.
         """
@@ -167,10 +171,12 @@ class VcnManager:
             try:
                 client.delete_vcn(vcn_id=vcn_id)
                 deleted.append(vcn_id)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+            except Exception as delete_error:
+                # Keep sweeping; the caller raises the collected
+                # failures once every delete was attempted.
+                if failures is not None:
+                    failures.append("VCN {}: {}".format(
+                        vcn_id, delete_error))
         rtnval = deleted
         return rtnval
 

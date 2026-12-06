@@ -51,6 +51,141 @@ def basic_credential_from_vsphere(*, credential: VSphereCredential
     return rtnval
 
 
+def _placement_spec(*, target: Any) -> Any:
+    """
+        Translate a venue placement dict into a :class:`VmPlacementSpec`.
+
+        :param target: A dict with any of ``datacenter`` / ``cluster`` /
+            ``host`` / ``resource_pool`` / ``folder`` / ``datastore``, or an
+            already-typed spec (returned unchanged).
+
+        :returns: A :class:`VmPlacementSpec`.
+    """
+    if not isinstance(target, dict):
+        rtnval = target
+        return rtnval
+
+    from ccai.restclient.vsphere.specs.vmplacement import VmPlacementSpec
+
+    fields = {}
+    for key in ("datacenter", "cluster", "host", "resource_pool", "folder",
+                "datastore"):
+        value = target.get(key, None)
+        if value is not None:
+            fields[key] = value
+    rtnval = VmPlacementSpec(**fields)
+    return rtnval
+
+
+def _content_deploy_spec(*, deploy_spec: Any) -> Any:
+    """
+        Translate a venue deploy dict into a :class:`ContentDeploySpec`.
+
+        :param deploy_spec: A dict carrying ``name`` (the target VM name), or
+            an already-typed spec (returned unchanged).
+
+        :returns: A :class:`ContentDeploySpec`.
+    """
+    if not isinstance(deploy_spec, dict):
+        rtnval = deploy_spec
+        return rtnval
+
+    from ccai.restclient.vsphere.specs.contentdeploy import ContentDeploySpec
+
+    rtnval = ContentDeploySpec(target_vm_name=deploy_spec["name"],
+                               accept_all_eula=True)
+    return rtnval
+
+
+def _create_spec(*, spec: Any) -> Any:
+    """
+        Translate a venue create dict into a :class:`VmCreateSpec`.
+
+        :param spec: A dict carrying ``name``, ``guest_os``, ``placement``,
+            ``cpu``, ``memory``, ``disks`` and ``nics``, or an already-typed
+            spec (returned unchanged).
+
+        :returns: A :class:`VmCreateSpec`.
+    """
+    if not isinstance(spec, dict):
+        rtnval = spec
+        return rtnval
+
+    from ccai.restclient.vsphere.specs.vmcreate import VmCreateSpec
+
+    fields: Dict[str, Any] = {"name": spec["name"],
+                              "guest_OS": spec["guest_os"]}
+    placement = spec.get("placement", None)
+    if placement is not None:
+        fields["placement"] = _placement_spec(target=placement).to_dict()
+    hardware: Dict[str, Any] = {}
+    cpu = spec.get("cpu", None)
+    if cpu is not None:
+        hardware["cpu_count"] = cpu.get("count")
+    memory = spec.get("memory", None)
+    if memory is not None:
+        hardware["memory_mib"] = memory.get("size_mib")
+    if len(hardware) > 0:
+        fields["hardware"] = hardware
+    disks = spec.get("disks", None)
+    if disks is not None:
+        fields["storage"] = {"disks": list(disks)}
+    nics = spec.get("nics", None)
+    if nics is not None:
+        fields["networks"] = list(nics)
+    rtnval = VmCreateSpec(**fields)
+    return rtnval
+
+
+def _clone_spec(*, spec: Dict[str, Any]) -> Any:
+    """
+        Translate a venue create dict naming ``template_vm`` into a
+        :class:`VmCloneSpec` (the template path clones the template).
+
+        :param spec: The venue create dict.
+
+        :returns: A :class:`VmCloneSpec`.
+    """
+    from ccai.restclient.vsphere.specs.vmclone import VmCloneSpec
+
+    fields: Dict[str, Any] = {"source_vm_id": spec["template_vm"],
+                              "target_name": spec["name"],
+                              "power_on_after": False}
+    placement = spec.get("placement", None)
+    if placement is not None:
+        fields["placement"] = _placement_spec(target=placement).to_dict()
+    rtnval = VmCloneSpec(**fields)
+    return rtnval
+
+
+def _guest_customization_spec(*, spec: Any) -> Any:
+    """
+        Translate a venue guest-customization dict into a
+        :class:`VmGuestCustomizationSpec`.
+
+        :param spec: A dict of VmGuestCustomizationSpec fields, or an
+            already-typed spec (returned unchanged).
+
+        :returns: A :class:`VmGuestCustomizationSpec`.
+    """
+    if not isinstance(spec, dict):
+        rtnval = spec
+        return rtnval
+
+    from ccai.restclient.vsphere.specs.vmguestcustomization import (
+        VmGuestCustomizationSpec
+    )
+
+    fields: Dict[str, Any] = {}
+    for key in ("hostname", "dns_servers", "dns_search", "network_configs",
+                "ssh_authorized_keys", "run_command_scripts"):
+        value = spec.get(key, None)
+        if value is not None:
+            fields[key] = value
+    rtnval = VmGuestCustomizationSpec(**fields)
+    return rtnval
+
+
 class VSphereOps:
     """
         Facade over :class:`VSphereClient`.
@@ -115,20 +250,25 @@ class VSphereOps:
 
     @classmethod
     def from_credential(cls, *, host: str, credential: VSphereCredential,
-                        port: Optional[int] = None) -> "VSphereOps":
+                        port: Optional[int] = None,
+                        verify_certificate: bool = True) -> "VSphereOps":
         """
             Build a :class:`VSphereOps` from a :class:`VSphereCredential`.
 
             :param host: vCenter hostname or IP.
             :param credential: The VSphereCredential.
             :param port: Optional non-default vCenter port.
+            :param verify_certificate: Verify the vCenter TLS certificate
+                (default ``True``); ``False`` is the lab opt-out for a
+                self-signed vCenter.
 
             :returns: A VSphereOps wrapping a freshly-constructed client.
         """
         from ccai.restclient.vsphere.vsphereclient import VSphereClient
 
         basic = basic_credential_from_vsphere(credential=credential)
-        client = VSphereClient(host=host, credential=basic, port=port)
+        client = VSphereClient(host=host, credential=basic, port=port,
+                               verify_certificate=verify_certificate)
         rtnval = cls(client=client)
         return rtnval
 
@@ -208,16 +348,25 @@ class VSphereOps:
         """
             Deploy a content-library OVF item, awaiting the deploy task.
 
+            The venue stages describe the deploy with plain dicts
+            (``target``: ``folder`` / ``cluster`` / ``datastore``;
+            ``deploy_spec``: ``name``); they are translated here into the
+            :class:`VmPlacementSpec` / :class:`ContentDeploySpec` the
+            restclient requires.  Typed specs are passed through.
+
             :param item_id: Library item identifier.
-            :param target: A placement spec.
-            :param deploy_spec: A content-deploy spec.
+            :param target: A placement spec (dict or VmPlacementSpec).
+            :param deploy_spec: A content-deploy spec (dict or
+                ContentDeploySpec).
             :param aspects: Behaviour controls.
 
-            :returns: The completed task result payload.
+            :returns: The completed task result payload; ``resource_id`` is
+                the deployed VM id.
         """
         vaspects = self._vsphere_aspects(aspects=aspects)
         handle = self._client.Content.deploy_ovf_item(
-            item_id=item_id, target=target, deploy_spec=deploy_spec,
+            item_id=item_id, target=_placement_spec(target=target),
+            deploy_spec=_content_deploy_spec(deploy_spec=deploy_spec),
             aspects=vaspects,
         )
         rtnval = self._wait(handle=handle, aspects=vaspects)
@@ -278,15 +427,29 @@ class VSphereOps:
 
     def create_vm(self, *, spec: Any, aspects: Any) -> Dict[str, Any]:
         """
-            Create a VM from a ``VmCreateSpec``, awaiting the create task.
+            Create a VM, awaiting the create task.
 
-            :param spec: A VmCreateSpec.
+            The venue stages describe the VM with a plain dict (``name``,
+            ``guest_os``, ``placement``, ``cpu``, ``memory``, ``disks``,
+            ``nics`` and, for the template path, ``template_vm``).  A dict
+            naming ``template_vm`` is realised as a clone of that template
+            (:class:`VmCloneSpec`); any other dict becomes a
+            :class:`VmCreateSpec`.  Typed specs are passed through.
+
+            :param spec: The create description (dict, VmCreateSpec or
+                VmCloneSpec).
             :param aspects: Behaviour controls.
 
-            :returns: The completed task result payload.
+            :returns: The completed task result payload; ``resource_id`` is
+                the new VM id.
         """
         vaspects = self._vsphere_aspects(aspects=aspects)
-        handle = self._client.Vm.create(spec=spec, aspects=vaspects)
+        if isinstance(spec, dict) and spec.get("template_vm") is not None:
+            handle = self._client.Vm.clone(spec=_clone_spec(spec=spec),
+                                           aspects=vaspects)
+        else:
+            handle = self._client.Vm.create(spec=_create_spec(spec=spec),
+                                            aspects=vaspects)
         rtnval = self._wait(handle=handle, aspects=vaspects)
         return rtnval
 
@@ -306,13 +469,19 @@ class VSphereOps:
             Apply a power action to a VM, awaiting the power task.
 
             :param vm_id: VM identifier.
-            :param action: Power action, e.g. ``start`` or ``stop``.
+            :param action: Power action, e.g. ``start`` or ``stop`` (a vCenter
+                REST token or a :class:`VmPowerAction` value).
             :param aspects: Behaviour controls.
 
             :returns: The completed task result payload.
         """
+        from ccai.restclient.vsphere.specs.vmpoweraction import (
+            VmPowerActionSpec
+        )
+
         vaspects = self._vsphere_aspects(aspects=aspects)
-        handle = self._client.Vm.power(vm_id=vm_id, action=action,
+        handle = self._client.Vm.power(vm_id=vm_id,
+                                       spec=VmPowerActionSpec(action=action),
                                        aspects=vaspects)
         rtnval = self._wait(handle=handle, aspects=vaspects)
         return rtnval
@@ -344,7 +513,10 @@ class VSphereOps:
             Apply a guest-customization spec to a VM, awaiting the task.
 
             :param vm_id: VM identifier.
-            :param spec: A VmGuestCustomizationSpec-shaped object.
+            :param spec: A :class:`VmGuestCustomizationSpec`, or a dict of
+                its fields (``hostname``, ``ssh_authorized_keys``,
+                ``run_command_scripts``, ``dns_servers``, ``dns_search``,
+                ``network_configs``).
             :param guest_os_family: ``linux`` or ``windows``.
             :param aspects: Behaviour controls.
 
@@ -352,7 +524,8 @@ class VSphereOps:
         """
         vaspects = self._vsphere_aspects(aspects=aspects)
         handle = self._client.Guest.apply_guest_customization_spec(
-            vm=vm_id, spec=spec, guest_os_family=guest_os_family,
+            vm=vm_id, spec=_guest_customization_spec(spec=spec),
+            guest_os_family=guest_os_family,
             aspects=vaspects,
         )
         rtnval = self._wait(handle=handle, aspects=vaspects)
@@ -369,12 +542,15 @@ class VSphereOps:
 
             Tolerates ``None`` handles (operations that complete
             synchronously) and handles whose ``wait`` returns either a
-            dict or a result object.
+            dict or a result object.  restclient-vsphere 1.3 returns a
+            ``TaskResult`` whose ``payload`` is the created resource id
+            (the handle's ``resource_id`` carries it too).
 
             :param handle: A VSphereTaskHandle or None.
             :param aspects: Behaviour controls forwarded to ``wait``.
 
-            :returns: A dict result payload (possibly empty).
+            :returns: A dict result payload (possibly empty); a created
+                resource id is under ``resource_id``.
         """
         if handle is None:
             rtnval: Dict[str, Any] = {}
@@ -385,15 +561,24 @@ class VSphereOps:
             rtnval = result
             return rtnval
 
-        payload = getattr(result, "result", None)
+        payload = getattr(result, "payload", None)
         if isinstance(payload, dict):
             rtnval = payload
             return rtnval
-
-        resource_id = getattr(result, "resource_id", None)
-        if resource_id is not None:
-            rtnval = {"resource_id": resource_id}
+        if isinstance(payload, str) and len(payload) > 0:
+            rtnval = {"resource_id": payload}
             return rtnval
+
+        legacy_payload = getattr(result, "result", None)
+        if isinstance(legacy_payload, dict):
+            rtnval = legacy_payload
+            return rtnval
+
+        for source in (result, handle):
+            resource_id = getattr(source, "resource_id", None)
+            if isinstance(resource_id, str) and len(resource_id) > 0:
+                rtnval = {"resource_id": resource_id}
+                return rtnval
 
         rtnval = {}
         return rtnval

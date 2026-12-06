@@ -39,7 +39,8 @@ from ccai.provisioning.venues.crusoe.crusoespec import CrusoeSpec
 def basic_spec(*, with_vpn: bool = False,
                accelerators: Optional[List[CloudAcceleratorSpec]] = None,
                interconnect: Optional[CloudInterconnect] = None,
-               instance_size: str = "c1.small") -> CrusoeSpec:
+               instance_size: str = "c1.small",
+               with_security_group: bool = True) -> CrusoeSpec:
     """
         Build a baseline CrusoeSpec with one VPC + subnet + SG + keypair +
         instance + volume.
@@ -48,6 +49,10 @@ def basic_spec(*, with_vpn: bool = False,
         :param accelerators: Optional accelerator list for the instance.
         :param interconnect: Optional interconnect for the instance.
         :param instance_size: The instance size hint.
+        :param with_security_group: When False the spec declares (and the
+            instance names) no security group; validate rejects them while
+            restclient-crusoe has no security-group API (NEW-B1, D42 P4).
+
 
         :returns: A CrusoeSpec.
     """
@@ -72,7 +77,9 @@ def basic_spec(*, with_vpn: bool = False,
 
     instance = CloudInstance(name="node-0", profile_ref="gpu",
                              image=image, size=instance_size, subnet="sub-a",
-                             security_groups=["sg-a"], keypair="kp-a",
+                             security_groups=(["sg-a"] if with_security_group
+                                              is True else []),
+                             keypair="kp-a",
                              accelerators=accelerators,
                              interconnect=interconnect,
                              vpn_join=vpn_join)
@@ -81,6 +88,8 @@ def basic_spec(*, with_vpn: bool = False,
                                 attached_to="node-0")
 
     rtnval = CrusoeSpec(networks=[network], subnets=[subnet],
-                        security_groups=[sg], keypairs=[keypair],
+                        security_groups=([sg] if with_security_group is True
+                                         else []),
+                        keypairs=[keypair],
                         instances=[instance], volumes=[volume])
     return rtnval

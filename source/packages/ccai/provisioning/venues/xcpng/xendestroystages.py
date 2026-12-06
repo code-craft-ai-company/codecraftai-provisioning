@@ -14,7 +14,12 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
+
+from ccai.provisioning.venues.xcpng.xennaming import (
+    legacy_volume_name_for, run_vdi_description, volume_name_for
+)
 
 from ccai.provisioning.venues.xcpng.xentagtranslator import (
     XenTagTranslator
@@ -57,16 +62,23 @@ class XenDestroyStages:
             :param vpn_records: The VPN-device records captured at apply.
             :param vpn_control_plane: Optional ``IVPNControlPlane`` impl.
             :param aspects: Behaviour control for the interop client.
+
+            :raises: ProvisioningDestroyError after the sweep when a VM or
+                disk could not be removed (D42 P3).
         """
-        _ = spec
+        sweep = DestroySweep(venue_name="xcpng")
         owned_vms = self._owned_vms(run_id=run_id, aspects=aspects)
 
         for vm in owned_vms:
-            self._teardown_vm(vm=vm, aspects=aspects)
+            sweep.run(step="tear down VM {}".format(vm.name_label),
+                      func=lambda vm=vm: self.teardown_run_vm(
+                          vm=vm, run_id=run_id, spec=spec, aspects=aspects))
 
-        self._cleanup_vpn_devices(vpn_records=vpn_records,
-                                  vpn_control_plane=vpn_control_plane,
-                                  aspects=aspects)
+        sweep.run(step="deregister VPN devices",
+                  func=lambda: self._cleanup_vpn_devices(
+                      vpn_records=vpn_records,
+                      vpn_control_plane=vpn_control_plane, aspects=aspects))
+        sweep.raise_if_failed()
         return
 
     def _owned_vms(self, *, run_id: str, aspects: Any) -> List[Any]:
@@ -85,11 +97,22 @@ class XenDestroyStages:
         rtnval = owned
         return rtnval
 
-    def _teardown_vm(self, *, vm: Any, aspects: Any) -> None:
+    def teardown_run_vm(self, *, vm: Any, run_id: str,
+                        spec: Optional[XcpngSpec], aspects: Any) -> None:
         """
-            Clean-shutdown then destroy a single VM and its run VDIs.
+            Clean-shutdown then destroy a run VM and the disks the run made
+            for it.
+
+            XAPI ``VM.destroy`` leaves the VM's VDIs behind.  The run's disks
+            are the cloned root disk (the bootable VBD's VDI) and the data
+            VDIs the run created, recognised by their name_label (current or
+            legacy) or the run's ``name_description``.  A VDI held in an ISO
+            SR (a shared install / tools ISO in a CD drive) is never deleted;
+            neither is any other attached VDI.
 
             :param vm: The XenVm record to tear down.
+            :param run_id: The provisioning run id.
+            :param spec: The :class:`XcpngSpec` (volume names), or ``None``.
             :param aspects: Behaviour control for the interop client.
         """
         if vm.power_state != "Halted":
@@ -98,7 +121,8 @@ class XenDestroyStages:
             if shutdown_handle is not None:
                 shutdown_handle.wait(aspects=aspects)
 
-        vdi_uuids = self._run_vdi_uuids(vm_uuid=vm.uuid, aspects=aspects)
+        vdi_uuids = self._run_vdi_uuids(vm_uuid=vm.uuid, run_id=run_id,
+                                        spec=spec, aspects=aspects)
 
         self._client.Vms.destroy(vm_uuid=vm.uuid, aspects=aspects)
 
@@ -106,21 +130,49 @@ class XenDestroyStages:
             self._client.Vdi.delete(vdi_uuid=vdi_uuid, aspects=aspects)
         return
 
-    def _run_vdi_uuids(self, *, vm_uuid: str, aspects: Any) -> List[str]:
+    def _run_vdi_uuids(self, *, vm_uuid: str, run_id: str,
+                       spec: Optional[XcpngSpec], aspects: Any) -> List[str]:
         """
-            Return the VDI uuids attached to a VM through non-boot VBDs.
+            Return the uuids of the run's VDIs attached to a VM.
 
             :param vm_uuid: The VM uuid.
+            :param run_id: The provisioning run id.
+            :param spec: The :class:`XcpngSpec`, or ``None``.
             :param aspects: Behaviour control for the interop client.
 
-            :returns: The list of attached VDI uuids.
+            :returns: The VDI uuids to delete after the VM.
         """
+        vbds = [vbd for vbd in self._client.Vbds.list(vm_uuid=vm_uuid,
+                                                     aspects=aspects)
+                if vbd.vdi_uuid is not None and len(vbd.vdi_uuid) > 0]
+        if len(vbds) == 0:
+            rtnval: List[str] = []
+            return rtnval
+
+        iso_srs = set(sr.uuid for sr in self._client.Sr.list(aspects=aspects)
+                      if (sr.type or "").lower() == "iso")
+        vdis_by_uuid = dict((vdi.uuid, vdi) for vdi in self._client.Vdi.list(
+            aspects=aspects))
+
+        run_labels = set()
+        if spec is not None:
+            for volume in spec.volumes:
+                run_labels.add(volume_name_for(spec_name=volume.name,
+                                               run_id=run_id))
+                run_labels.add(legacy_volume_name_for(spec_name=volume.name,
+                                                      run_id=run_id))
+        run_description = run_vdi_description(run_id=run_id)
+
         out: List[str] = []
-        for vbd in self._client.Vbds.list(vm_uuid=vm_uuid, aspects=aspects):
-            if vbd.bootable is True:
+        for vbd in vbds:
+            vdi = vdis_by_uuid.get(vbd.vdi_uuid, None)
+            if vdi is None or vdi.sr_uuid in iso_srs:
                 continue
-            if vbd.vdi_uuid is not None and len(vbd.vdi_uuid) > 0:
-                out.append(vbd.vdi_uuid)
+            is_run_disk = (vbd.bootable is True
+                           or vdi.name_label in run_labels
+                           or vdi.name_description == run_description)
+            if is_run_disk:
+                out.append(vdi.uuid)
         rtnval = out
         return rtnval
 

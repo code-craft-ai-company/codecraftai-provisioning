@@ -11,8 +11,9 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -164,18 +165,23 @@ class PlacementManager:
         return rtnval
 
     def destroy(self, *, resource_group: str,
-                run_id: str, aspects: Any) -> List[str]:
+                run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned PPG in the ResourceGroup for the run.
 
             :param resource_group: ResourceGroup name.
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the delete pollers).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed PPG names.
         """
         client = self._compute()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="azure")
         try:
             listing = list(
                 client.proximity_placement_groups.list_by_resource_group(
@@ -197,16 +203,16 @@ class PlacementManager:
                                   run_id=run_id):
                 continue
             ppg_name = getattr(ppg, "name", "")
-            try:
-                client.proximity_placement_groups.delete(
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, ppg_name),
+                func=lambda ppg_name=ppg_name: client.proximity_placement_groups.delete(
                     resource_group_name=resource_group,
                     proximity_placement_group_name=ppg_name,
-                )
+                ))
+            if done:
                 deleted.append(ppg_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval

@@ -27,6 +27,9 @@ from ccai.provisioning.model.cloud.cloudinstancesizecatalog import (
 )
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
 from ccai.provisioning.model.cloud.preemptionpolicy import PreemptionPolicy
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -34,6 +37,8 @@ from ccai.provisioning.venues.aws.awsboto3sessionfactory import (
     AwsBoto3SessionFactory
 )
 from ccai.provisioning.venues.aws.awserrors import AwsValidationError
+from ccai.provisioning.venues.aws.awstask import wait_until
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.aws.awsidempotency import (
     owner_filters, tag_dict_from_aws
 )
@@ -177,21 +182,27 @@ class InstanceManager:
         return rtnval
 
     def render_user_data(self, *, instance: CloudInstance,
-                         authkey: str) -> str:
+                         authkey: Optional[str], run_id: Optional[str] = None,
+                         index: int = 0) -> str:
         """
             Render the cloud-init body (yaml) for the instance.
 
             :param instance: The CloudInstance.
             :param authkey: Minted auth-key value.
+            :param run_id: Run id for the ``{run_id}`` hostname token.
+            :param index: The instance's position for the ``{index}`` token.
 
             :returns: A yaml-formatted ``#cloud-config`` body, or "" when
                       no ``vpn_join`` is declared.
+
+            :raises: SchemaSemanticError for an unknown hostname token.
         """
         rendered_hostname: Optional[str] = None
         if instance.vpn_join is not None:
-            rendered_hostname = instance.vpn_join.hostname_template.replace(
-                "{instance_name}", instance.name
-            )
+            # MYT-768: the shared renderer rejects unknown tokens instead of
+            # leaving them literal in the bootstrap.
+            rendered_hostname = render_instance_hostname(
+                instance=instance, index=index, run_id=run_id)
 
         # The shared composer folds VPN join, Python environments and the
         # raw user_data_script into one document.
@@ -230,7 +241,8 @@ class InstanceManager:
                keypair_aws_name: Optional[str],
                default_tags: List[Dict[str, str]],
                authkey: Optional[str],
-               aspects: Any
+               aspects: Any,
+               index: int = 0
                ) -> Tuple[ProvisionedResource, Dict[str, Any]]:
         """
             Match-then-act create-or-reuse for an EC2 instance.
@@ -243,6 +255,8 @@ class InstanceManager:
             :param default_tags: Venue default tags.
             :param authkey: Pre-minted VPN authkey (when vpn_join is set).
             :param aspects: Aspects.
+            :param index: The instance's position among the venue's
+                          instances (``{index}`` hostname token).
 
             :returns: (ProvisionedResource, info-dict including ``vpn_device_id``).
         """
@@ -275,8 +289,7 @@ class InstanceManager:
         ami_id = self._image_resolver.resolve(image=desired.image)
 
         user_data_body = self.render_user_data(
-            instance=desired,
-            authkey=authkey if authkey is not None else "PLACEHOLDER",
+            instance=desired, authkey=authkey, run_id=run_id, index=index,
         )
         user_data_b64 = ""
         if len(user_data_body) > 0:
@@ -301,9 +314,18 @@ class InstanceManager:
         run_kwargs["InstanceType"] = instance_type
         run_kwargs["MinCount"] = 1
         run_kwargs["MaxCount"] = 1
-        run_kwargs["SubnetId"] = subnet_id
+        # MYT-403: launch through the primary network interface so the
+        # public address request is explicit (AssociatePublicIpAddress) on
+        # every subnet, not only in the EFA branch.  SubnetId / Groups move
+        # onto the interface: EC2 rejects them at both levels at once.
+        primary_eni: Dict[str, Any] = {
+            "DeviceIndex": 0,
+            "SubnetId": subnet_id,
+            "AssociatePublicIpAddress": bool(desired.public_ip),
+        }
         if len(sg_ids) > 0:
-            run_kwargs["SecurityGroupIds"] = list(sg_ids)
+            primary_eni["Groups"] = list(sg_ids)
+        run_kwargs["NetworkInterfaces"] = [primary_eni]
         if keypair_aws_name is not None and len(keypair_aws_name) > 0:
             run_kwargs["KeyName"] = keypair_aws_name
         if len(user_data_b64) > 0:
@@ -327,15 +349,7 @@ class InstanceManager:
             )
             run_kwargs["Placement"] = {"GroupName": pg_name}
             # EFA-enabled primary ENI.
-            run_kwargs.pop("SubnetId", None)
-            run_kwargs.pop("SecurityGroupIds", None)
-            run_kwargs["NetworkInterfaces"] = [{
-                "DeviceIndex": 0,
-                "SubnetId": subnet_id,
-                "Groups": list(sg_ids),
-                "InterfaceType": "efa",
-                "AssociatePublicIpAddress": bool(desired.public_ip),
-            }]
+            primary_eni["InterfaceType"] = "efa"
 
         # Preemption policy mapping.
         policy = desired.preemption_policy
@@ -417,12 +431,18 @@ class InstanceManager:
         rtnval = value
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[Dict[str, Any]]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[Dict[str, Any]]:
         """
-            Terminate every owned instance and return per-instance vpn info.
+            Terminate every owned instance, wait until EC2 reports them
+            terminated (MYT-157: their volumes, security groups and subnets
+            cannot be deleted before), and return per-instance vpn info.
 
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (``verify_timeout`` / ``verify_interval``
+                            bound the wait).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of dicts ``{"instance_id", "vpn_device_id",
                       "had_vpn_join"}``.
@@ -454,16 +474,64 @@ class InstanceManager:
                     ) is not None,
                 })
 
+        local_sweep = sweep if sweep is not None else DestroySweep(venue_name="aws")
         if len(ids) > 0:
-            try:
-                client.terminate_instances(InstanceIds=ids)
-            except Exception:
-                # Best-effort teardown; a failed delete must not stop the remaining
-                # resources of the run from being torn down.
-                pass
+            terminated = local_sweep.attempt(
+                step="terminate instances {}".format(", ".join(ids)),
+                func=lambda: client.terminate_instances(InstanceIds=ids))
+            if terminated:
+                local_sweep.run(
+                    step="wait for instances terminated",
+                    func=lambda: wait_until(
+                        predicate=lambda: self._all_terminated(ids=ids),
+                        aspects=aspects,
+                        description="instances {} terminated".format(ids)))
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = records
         return rtnval
+
+    def _all_terminated(self, *, ids: List[str]) -> bool:
+        """
+            Whether every listed instance is terminated (or gone).
+
+            :param ids: Instance ids.
+
+            :returns: True when none is in another state.
+        """
+        response = self._ec2().describe_instances(InstanceIds=list(ids))
+        for reservation in response.get("Reservations", []):
+            for entry in reservation.get("Instances", []):
+                if entry.get("State", {}).get("Name", "") != "terminated":
+                    rtnval = False
+                    return rtnval
+        rtnval = True
+        return rtnval
+
+    def wait_running(self, *, instance_id: str, aspects: Any) -> None:
+        """
+            Wait until an instance reports ``running`` (an EBS volume can only
+            be attached to a running or stopped instance, MYT-158).
+
+            :param instance_id: AWS instance id.
+            :param aspects: Aspects bounding the wait.
+
+            :raises: AwsWaitTimeoutError
+        """
+        def _running() -> bool:
+            response = self._ec2().describe_instances(InstanceIds=[instance_id])
+            for reservation in response.get("Reservations", []):
+                for entry in reservation.get("Instances", []):
+                    state = entry.get("State", {}).get("Name", "")
+                    rtnval = state in ("running", "stopped")
+                    return rtnval
+            rtnval = False
+            return rtnval
+
+        wait_until(predicate=_running, aspects=aspects,
+                   description="instance {} running".format(instance_id))
+        return
 
     def list_owned(self, *, run_id: str) -> List[ProvisionedResource]:
         """

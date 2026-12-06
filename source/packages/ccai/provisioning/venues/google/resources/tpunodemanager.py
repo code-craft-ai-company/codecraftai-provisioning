@@ -15,6 +15,7 @@ import os
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudacceleratorcatalog import (
     CloudAcceleratorCatalog
 )
@@ -33,7 +34,7 @@ from ccai.provisioning.venues.google.gcpidempotency import (
     belongs_to_run
 )
 from ccai.provisioning.venues.google.gcptagging import (
-    base_resource_labels, from_labels, RESOURCE_NAME_LABEL_KEY
+    owner_resource_name, base_resource_labels, from_labels
 )
 
 
@@ -237,13 +238,13 @@ class TpuNodeManager:
                 defaults=default_tags,
             )
             node_body: Dict[str, Any] = {
-                "accelerator_type": tpu_type,
-                "runtime_version": "tpu-vm-base",
+                "acceleratorType": tpu_type,
+                "runtimeVersion": "tpu-vm-base",
                 "labels": labels,
             }
             operation = client.create_node(parent=self._parent(zone=zone),
                                             node_id=node_id, node=node_body)
-            wait_for_operation(operation=operation)
+            wait_for_operation(operation=operation, aspects=aspects)
             existing = client.get_node(
                 name="{}/nodes/{}".format(self._parent(zone=zone), node_id)
             )
@@ -263,29 +264,38 @@ class TpuNodeManager:
         return rtnval
 
     def destroy(self, *, run_id: str, zone: str,
-                aspects: Any) -> List[str]:
+                aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned TPU node in the zone for the run.
 
             :param run_id: Run identifier.
             :param zone: Zone to scan.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the operation waits).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed TPU node ids.
         """
         client = self._client()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="gcp")
         for entry in self.list_raw(run_id=run_id, zone=zone):
             node_name = entry.name
             if len(node_name) == 0:
                 continue
-            try:
-                client.delete_node(name=node_name)
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, node_name),
+                func=lambda node_name=node_name, entry=entry: wait_for_operation(
+                    operation=client.delete_node(
+                        name=node_name,
+                    ),
+                    aspects=aspects))
+            if done:
                 deleted.append(node_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 
@@ -321,7 +331,9 @@ class TpuNodeManager:
         out: List[ProvisionedResource] = []
         for entry in self.list_raw(run_id=run_id, zone=zone):
             labels = labels_of(resource=entry)
-            name = labels.get(RESOURCE_NAME_LABEL_KEY, "")
+            name = owner_resource_name(
+                description=getattr(entry, "description", None),
+                labels=labels)
             if len(name) == 0:
                 continue
             node_name = entry.name

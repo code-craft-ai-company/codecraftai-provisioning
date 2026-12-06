@@ -14,6 +14,7 @@ __credits__ = []
 
 
 import hashlib
+import shlex
 
 from typing import Any, List, Optional
 
@@ -22,6 +23,12 @@ from typing import Any, List, Optional
 # /dev/net/tun device, so Tailscale must run in userspace networking mode.
 _USERSPACE_FLAG = "--tun=userspace-networking"
 
+# The pod environment variable that carries a VPN-joined pod's Tailscale auth
+# key. The start script copies it into a private temp file, unsets it before
+# anything else runs, and hands the file to ``tailscale up``, so the key is on
+# no command line (neither the pod start command nor a process argv).
+TS_AUTHKEY_ENV = "TS_AUTHKEY"
+
 
 class RpContainerStartRenderer:
     """
@@ -29,7 +36,7 @@ class RpContainerStartRenderer:
 
         RunPod pods are containers, not VMs — there is no cloud-init. The
         bring-up logic is instead a shell script handed to the pod as its
-        ``dockerArgs`` / container start command. When a workload carries a
+        container start command (the REST v2 ``args``). When a workload carries a
         :class:`VPNJoinSpec` the renderer prepends a userspace-mode Tailscale
         install + ``tailscale up`` block, since RunPod containers lack
         ``NET_ADMIN`` and a TUN device. For the same inputs the rendered
@@ -45,9 +52,9 @@ class RpContainerStartRenderer:
             :param workload: The :class:`WorkloadJob` / :class:`WorkloadService`.
             :param vpn_join: The :class:`VPNJoinSpec`, or ``None`` when the
                 workload does not join a VPN.
-            :param authkey: An ephemeral Tailscale auth key. Only consumed
-                when ``vpn_join`` is set; placeholder-substituted when
-                ``None`` so the script stays deterministic for hashing.
+            :param authkey: Ignored; kept for compatibility. The auth key is
+                delivered in the pod environment variable
+                :data:`TS_AUTHKEY_ENV` and never embedded in the script.
             :param hostname: The Tailscale hostname for the pod.
 
             :returns: The rendered container start script.
@@ -63,7 +70,7 @@ class RpContainerStartRenderer:
 
         command = getattr(workload, "command", None)
         if command is not None and len(command) > 0:
-            lines.append("exec {}".format(" ".join(command)))
+            lines.append("exec {}".format(shlex.join(command)))
         else:
             lines.append("exec sleep infinity")
 
@@ -77,15 +84,11 @@ class RpContainerStartRenderer:
             Render the userspace-mode Tailscale install + bring-up block.
 
             :param vpn_join: The :class:`VPNJoinSpec`.
-            :param authkey: The ephemeral auth key, or ``None``.
+            :param authkey: Ignored (see :meth:`render`).
             :param hostname: The Tailscale hostname, or ``None``.
 
             :returns: The list of script lines.
         """
-        effective_key = authkey
-        if effective_key is None:
-            effective_key = "${TS_AUTHKEY}"
-
         effective_hostname = hostname
         if effective_hostname is None:
             effective_hostname = getattr(vpn_join, "hostname_template",
@@ -97,7 +100,6 @@ class RpContainerStartRenderer:
         # property of the minted auth key.  Passing either aborts the set -e
         # start script before the workload exec, so the pod never runs.
         up_args = ["tailscale", "up",
-                   "--authkey={}".format(effective_key),
                    "--hostname={}".format(effective_hostname)]
 
         advertise_tags = getattr(vpn_join, "advertise_tags", None)
@@ -110,10 +112,22 @@ class RpContainerStartRenderer:
             up_args.append("--advertise-routes={}".format(
                 ",".join(advertise_routes)))
 
+        # The key file reference is expanded by the shell, so it is appended
+        # unquoted-by-shlex with its own double quotes.
+        up_line = "{} --auth-key=\"file:$ts_authkey_file\"".format(
+            shlex.join(up_args))
+
         lines = [
             "curl -fsSL https://tailscale.com/install.sh | sh",
             "tailscaled {} --state=mem: &".format(_USERSPACE_FLAG),
-            " ".join(up_args),
+            # mktemp creates the file 0600; the variable is unset before the
+            # workload runs, so the workload never sees the key.
+            "ts_authkey_file=\"$(mktemp)\"",
+            "printf '%s' \"${{{}}}\" > \"$ts_authkey_file\"".format(
+                TS_AUTHKEY_ENV),
+            "unset {}".format(TS_AUTHKEY_ENV),
+            up_line,
+            "rm -f \"$ts_authkey_file\"",
         ]
         rtnval = lines
         return rtnval
@@ -131,4 +145,4 @@ class RpContainerStartRenderer:
         return rtnval
 
 
-__all__ = ["RpContainerStartRenderer"]
+__all__ = ["RpContainerStartRenderer", "TS_AUTHKEY_ENV"]

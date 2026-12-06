@@ -279,6 +279,16 @@ class RecordingVpnControlPlane:
         self.devices: List[Any] = []
         return
 
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects=None):
+        """
+            Hand out the fixed test auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
+
     def register_device(self, *, device_id: str, hostname: str) -> None:
         """
             Simulate a client joining the tailnet under a hostname.

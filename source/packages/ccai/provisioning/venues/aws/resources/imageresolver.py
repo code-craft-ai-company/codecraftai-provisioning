@@ -153,13 +153,12 @@ class ImageResolver:
         for arch_candidate in arch_aliases:
             name_pattern = pattern.format(version=version,
                                           arch=arch_candidate)
-            try:
-                response = client.describe_images(
-                    Owners=[owner],
-                    Filters=[{"Name": "name", "Values": [name_pattern]}],
-                )
-            except Exception:
-                continue
+            # MYT-590: a describe_images failure (throttling, auth) is real
+            # and propagates; only "no matching image" moves on.
+            response = client.describe_images(
+                Owners=[owner],
+                Filters=[{"Name": "name", "Values": [name_pattern]}],
+            )
 
             images = response.get("Images", [])
             if len(images) == 0:
@@ -169,26 +168,11 @@ class ImageResolver:
             rtnval = images[0].get("ImageId", None)
             return rtnval
 
-        # Last-resort: glob across versions for this family.
-        loose_pattern = pattern.replace("{version}", "*").replace(
-            "{arch}", "*"
-        )
-        try:
-            response = client.describe_images(
-                Owners=[owner],
-                Filters=[{"Name": "name", "Values": [loose_pattern]}],
-            )
-        except Exception:
-            rtnval = None
-            return rtnval
-
-        images = response.get("Images", [])
-        if len(images) == 0:
-            rtnval = None
-            return rtnval
-
-        images.sort(key=lambda img: img.get("CreationDate", ""), reverse=True)
-        rtnval = images[0].get("ImageId", None)
+        # MYT-590: no loose cross-version / cross-architecture glob here; it
+        # handed back an image of another release or architecture.  The
+        # caller falls through to SSM and then raises naming
+        # family/version/arch.
+        rtnval = None
         return rtnval
 
     def _try_ssm(self, *, family: str, version: str,

@@ -19,8 +19,11 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
     PlannedActionIntent
 )
 from ccai.provisioning.model.cloud.provisioningplan import ProvisioningPlan
+from ccai.provisioning.venues.proxmox.pveapplystages import (
+    find_missing_bridges, raise_missing_bridges
+)
 from ccai.provisioning.venues.proxmox.pvenaming import (
-    has_run_id_tag, vm_name_for
+    has_run_id_tag, run_vm_for
 )
 from ccai.provisioning.venues.proxmox.pveresolver import PveResolver
 from ccai.provisioning.venues.proxmox.proxmoxspec import ProxmoxSpec
@@ -78,7 +81,7 @@ class PvePlanBuilder:
     def _plan_networks(self, *, spec: ProxmoxSpec, run_id: str, aspects: Any,
                        actions: List[PlannedAction]) -> None:
         """
-            Append network CREATE/SKIP actions.
+            Append network SKIP actions for the pre-provisioned bridges.
 
             :param spec: The :class:`ProxmoxSpec`.
             :param run_id: The provisioning run id.
@@ -86,29 +89,22 @@ class PvePlanBuilder:
             :param actions: The action accumulator.
 
             :returns: ``None``.
+
+            :raises: :class:`PveValidationError` when a bridge is missing.
         """
-        # `run_id` retained for interface uniformity; bridges/VNets carry
-        # no per-run tag, so name identity is the ownership signal.
+        # `run_id` retained for interface uniformity; bridges are
+        # pre-provisioned (D42) and carry no per-run marker.
         _ = run_id
 
-        live_names: List[str] = []
-        if len(spec.networks) > 0:
-            node = self._resolver.default_node
-            if node is not None:
-                live = self._client.networks.list_node_networks(
-                    node_name=node, aspects=aspects
-                )
-                for entry in live:
-                    live_names.append(entry.iface)
-
+        missing = find_missing_bridges(client=self._client, spec=spec,
+                                       resolver=self._resolver,
+                                       aspects=aspects)
+        raise_missing_bridges(missing=missing)
         for network in spec.networks:
-            if network.name in live_names:
-                intent = PlannedActionIntent.SKIP
-            else:
-                intent = PlannedActionIntent.CREATE
-            actions.append(PlannedAction(intent=intent,
-                                         resource_kind="network",
-                                         resource_name=network.name))
+            actions.append(PlannedAction(
+                intent=PlannedActionIntent.SKIP, resource_kind="network",
+                resource_name=network.name,
+                diff={"note": "pre-provisioned bridge"}))
         return
 
     def _plan_security_groups(self, *, spec: ProxmoxSpec,
@@ -144,8 +140,8 @@ class PvePlanBuilder:
         live_by_name = self._live_vms_by_name(run_id=run_id, aspects=aspects)
 
         for inst in spec.instances:
-            venue_name = vm_name_for(spec_name=inst.name, run_id=run_id)
-            existing = live_by_name.get(venue_name, None)
+            existing = run_vm_for(live_by_name=live_by_name,
+                                  spec_name=inst.name, run_id=run_id)
 
             if existing is None:
                 actions.append(PlannedAction(

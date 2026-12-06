@@ -68,20 +68,16 @@ class VsPlanBuilder:
             if net_name is not None:
                 network_names.add(net_name)
 
-        vlan_map = self._config.subnet_vlan_ids
+        # Subnets attach to pre-provisioned port groups: never created.
+        # A missing port group is reported in the diff; apply refuses it.
         for subnet in spec.subnets:
-            pg_name = "{}-{}".format(run_id, subnet.name)
-            if pg_name not in network_names:
-                actions.append(PlannedAction(
-                    intent=PlannedActionIntent.CREATE,
-                    resource_kind="subnet", resource_name=subnet.name,
-                ))
-            else:
-                actions.append(PlannedAction(
-                    intent=PlannedActionIntent.SKIP,
-                    resource_kind="subnet", resource_name=subnet.name,
-                    diff={"vlan_id": vlan_map.get(subnet.name, 0)},
-                ))
+            pg_name = self._config.port_group_for(subnet_name=subnet.name)
+            actions.append(PlannedAction(
+                intent=PlannedActionIntent.SKIP,
+                resource_kind="subnet", resource_name=subnet.name,
+                diff={"port_group": pg_name,
+                      "port_group_exists": pg_name in network_names},
+            ))
 
         existing_vms = self._ops.list_vms(aspects=aspects)
         vm_names = set()

@@ -18,7 +18,14 @@ from ccai.provisioning.venues.vpncleanup import (
     deregister_devices_by_hostname
 )
 
-from ccai.provisioning.venues.lambdalabs.llnaming import instance_name_for
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.lambdalabs.llnaming import (
+    instance_name_for, legacy_instance_name_for
+)
+from ccai.provisioning.venues.lambdalabs.llownership import (
+    match_run_records
+)
+from ccai.provisioning.venues.lambdalabs.llsidecartag import LlSidecarTag
 from ccai.provisioning.venues.lambdalabs.lambdalabsspec import (
     LambdalabsSpec
 )
@@ -36,13 +43,17 @@ class LlDestroyStages:
         so file systems are detached (left in place), never deleted.
     """
 
-    def __init__(self, *, client: Any) -> None:
+    def __init__(self, *, client: Any, output_root: str = ".output"
+                 ) -> None:
         """
             Construct an LlDestroyStages.
 
             :param client: The Lambda Labs interop client.
+            :param output_root: The output root holding the run's sidecar
+                tag store (the instance ids the run created).
         """
         self._client = client
+        self._output_root = output_root
         return
 
     def destroy(self, *, spec: Optional[LambdalabsSpec], run_id: str,
@@ -50,6 +61,11 @@ class LlDestroyStages:
                 vpn_control_plane: Optional[Any], aspects: Any) -> None:
         """
             Terminate run-owned instances and clean up VPN devices.
+
+            Ownership: the run-scoped name of a declared instance, or a
+            legacy ``<name>-<run-id[:8]>`` name / any record (no spec) whose
+            id the run's sidecar recorded at apply.  A bare name suffix is
+            never trusted: runs sharing a run-id prefix share it.
 
             :param spec: The :class:`LambdalabsSpec`, or ``None`` when
                 destroying from a persisted run id.
@@ -59,69 +75,58 @@ class LlDestroyStages:
             :param aspects: Behaviour control for the interop client.
 
             :returns: ``None``.
+
+            :raises: ProvisioningDestroyError after the sweep when a
+                terminate or cluster delete failed (D42 P3).
         """
-        owned_names: List[str] = []
-        if spec is not None:
-            for inst in spec.instances:
-                owned_names.append(
-                    instance_name_for(spec_name=inst.name, run_id=run_id)
-                )
+        sweep = DestroySweep(venue_name="lambdalabs")
+        recorded_ids = set(LlSidecarTag(
+            runid=run_id, output_root=self._output_root).all_instance_ids())
 
         live_instances = self._client.list_instances(aspects=aspects)
-        terminate_ids: List[str] = []
-        for instance in live_instances:
-            if spec is None:
-                if instance.name.endswith("-" + _short(run_id=run_id)):
-                    terminate_ids.append(instance.identifier)
-            elif instance.name in owned_names:
-                terminate_ids.append(instance.identifier)
-
+        instance_matches = match_run_records(
+            spec=spec, run_id=run_id, records=live_instances,
+            recorded_ids=recorded_ids)
+        terminate_ids = [match.record.identifier
+                         for match in instance_matches]
         if len(terminate_ids) > 0:
-            self._client.terminate_instances(instance_ids=terminate_ids,
-                                             aspects=aspects)
+            sweep.run(step="terminate instances {}".format(
+                          ", ".join(terminate_ids)),
+                      func=lambda: self._client.terminate_instances(
+                          instance_ids=terminate_ids, aspects=aspects))
 
         # Tear down any 1-click clusters owned by the run.
         live_clusters = self._client.list_clusters(aspects=aspects)
-        for cluster in live_clusters:
-            if spec is None:
-                if cluster.name.endswith("-" + _short(run_id=run_id)):
-                    self._client.delete_cluster(cluster_id=cluster.identifier,
-                                                aspects=aspects)
-            elif cluster.name in owned_names:
-                self._client.delete_cluster(cluster_id=cluster.identifier,
-                                            aspects=aspects)
+        cluster_matches = match_run_records(
+            spec=spec, run_id=run_id, records=live_clusters,
+            recorded_ids=recorded_ids)
+        for match in cluster_matches:
+            sweep.run(step="delete cluster {}".format(match.venue_name),
+                      func=lambda cluster_id=match.record.identifier:
+                          self._client.delete_cluster(
+                              cluster_id=cluster_id, aspects=aspects))
 
         # De-register VPN devices durably: each VPN-joined instance joins the
-        # tailnet under its venue-side name (instance_name_for), recomputable
-        # from the spec here, and the real device ids are resolved from the
-        # control plane.  The apply-process vpn_records never populated a
-        # device id and are empty on a fresh destroy.
+        # tailnet under its venue-side name, recomputable from the spec here
+        # (plus the legacy name of a legacy-named instance), and the real
+        # device ids are resolved from the control plane.
         vpn_hostnames: List[str] = []
         if spec is not None:
+            legacy_spec_names = set(
+                match.spec_name for match in instance_matches + cluster_matches
+                if match.legacy is True)
             for inst in spec.instances:
-                if inst.vpn_join is not None:
-                    vpn_hostnames.append(
-                        instance_name_for(spec_name=inst.name, run_id=run_id)
-                    )
-        deregister_devices_by_hostname(
-            vpn_control_plane=vpn_control_plane,
-            hostnames=vpn_hostnames, aspects=aspects)
+                if inst.vpn_join is None:
+                    continue
+                vpn_hostnames.append(
+                    instance_name_for(spec_name=inst.name, run_id=run_id))
+                if inst.name in legacy_spec_names:
+                    vpn_hostnames.append(legacy_instance_name_for(
+                        spec_name=inst.name, run_id=run_id))
+        sweep.run(step="deregister VPN devices",
+                  func=lambda: deregister_devices_by_hostname(
+                      vpn_control_plane=vpn_control_plane,
+                      hostnames=vpn_hostnames, aspects=aspects))
+
+        sweep.raise_if_failed()
         return
-
-
-def _short(*, run_id: str) -> str:
-    """
-        Return the short form of a run id used for prefix matching.
-
-        :param run_id: The full provisioning run id.
-
-        :returns: The first eight characters of the run id.
-    """
-    if run_id is None:
-        rtnval = "run"
-        return rtnval
-    if len(run_id) <= 8:
-        rtnval = run_id
-        return rtnval
-    rtnval = run_id[:8]
-    return rtnval

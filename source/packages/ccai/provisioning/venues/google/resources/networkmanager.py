@@ -13,6 +13,7 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudnetwork import CloudNetwork
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
@@ -27,8 +28,7 @@ from ccai.provisioning.venues.google.gcpidempotency import (
     belongs_to_run
 )
 from ccai.provisioning.venues.google.gcptagging import (
-    from_labels, owner_description, parse_owner_labels,
-    RESOURCE_NAME_LABEL_KEY
+    owner_resource_name, from_labels, owner_description, parse_owner_labels
 )
 
 
@@ -143,12 +143,12 @@ class NetworkManager:
             )
             body: Dict[str, Any] = {
                 "name": gcp_name,
-                "auto_create_subnetworks": False,
+                "autoCreateSubnetworks": False,
                 "description": description,
             }
             operation = client.insert(project=project,
                                       network_resource=body)
-            wait_for_operation(operation=operation)
+            wait_for_operation(operation=operation, aspects=aspects)
             existing = client.get(project=project, network=gcp_name)
 
         labels = parse_owner_labels(description=existing.description)
@@ -176,29 +176,39 @@ class NetworkManager:
         )
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned VPC network for the run.
 
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the operation waits).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed network names.
         """
         client = self._client()
         project = self._session_factory.project
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="gcp")
         for entry in self.list_raw(run_id=run_id):
             gcp_name = entry.name
             if len(gcp_name) == 0:
                 continue
-            try:
-                client.delete(project=project, network=gcp_name)
+            done = local_sweep.attempt(
+                step="{} {}".format(self.KIND, gcp_name),
+                func=lambda gcp_name=gcp_name, entry=entry: wait_for_operation(
+                    operation=client.delete(
+                        project=project,
+                        network=gcp_name,
+                    ),
+                    aspects=aspects))
+            if done:
                 deleted.append(gcp_name)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 
@@ -233,7 +243,9 @@ class NetworkManager:
             labels = parse_owner_labels(description=entry.description)
             if labels is None:
                 labels = {}
-            name = labels.get(RESOURCE_NAME_LABEL_KEY, "")
+            name = owner_resource_name(
+                description=getattr(entry, "description", None),
+                labels=labels)
             if len(name) == 0:
                 continue
             entry_id = str(entry.id) if entry.id != 0 else entry.name

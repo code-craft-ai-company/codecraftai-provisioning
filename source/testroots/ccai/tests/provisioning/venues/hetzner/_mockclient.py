@@ -195,6 +195,23 @@ class _MockCollection:
         setattr(volume, "server", None)
         return
 
+    def add_subnet(self, *, network: Any, ip_range: str, network_zone: str,
+                   subnet_type: str = "cloud") -> None:
+        """
+            Record a subnet on a network (restclient NetworkGroup.add_subnet).
+
+            :param network: The network object.
+            :param ip_range: The subnet CIDR.
+            :param network_zone: The network zone.
+            :param subnet_type: The subnet type.
+        """
+        self._owner.add_subnet_calls += 1
+        subnets = list(getattr(network, "subnets", None) or [])
+        subnets.append({"ip_range": ip_range, "network_zone": network_zone,
+                        "type": subnet_type})
+        setattr(network, "subnets", subnets)
+        return
+
 
 class MockHetznerClient:
     """
@@ -214,6 +231,7 @@ class MockHetznerClient:
         self.attach_calls: int = 0
         self.detach_calls: int = 0
         self.resize_calls: int = 0
+        self.add_subnet_calls: int = 0
 
         self.networks: _MockCollection = _MockCollection(
             kind="network", owner=self)
@@ -302,11 +320,33 @@ class MockVpnControlPlane:
         """
             Construct a MockVpnControlPlane.
 
-            :param minted_authkey: The auth-key returned to callers.
+            :param minted_authkey: The auth-key returned by mint_authkey.
         """
         self.minted_authkey: str = minted_authkey
+        self.mint_calls: List[Dict[str, Any]] = []
+        self.devices: List[Any] = []
         self.deleted_devices: List[str] = []
         return
+
+    def mint_authkey(self, *, reusable: bool, ephemeral: bool,
+                     tags: List[str], ttl_seconds: int, aspects: Any) -> str:
+        """
+            Mint an auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The configured auth key.
+        """
+        self.mint_calls.append({"reusable": reusable, "ephemeral": ephemeral,
+                                "tags": list(tags),
+                                "ttl_seconds": ttl_seconds})
+        return self.minted_authkey
+
+    def list_devices(self, *, aspects: Any) -> List[Any]:
+        """
+            Enumerate registered devices (IVPNControlPlane.list_devices).
+
+            :returns: The devices registered through ``devices``.
+        """
+        return list(self.devices)
 
     def delete_device(self, *, device_id: str, aspects: Any) -> None:
         """

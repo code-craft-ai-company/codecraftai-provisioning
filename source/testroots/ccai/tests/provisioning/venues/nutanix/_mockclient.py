@@ -12,6 +12,8 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import copy
+
 from typing import Any, Dict, List, Optional
 
 from ccai.restclient.nutanix.model.nutanixcategory import NutanixCategory
@@ -707,6 +709,7 @@ class MockNutanixClient:
         self.create_volume_group_calls = 0
         self.create_vm_calls = 0
         self.update_vm_calls = 0
+        self.last_put_payload: Optional[Dict[str, Any]] = None
 
         self.clusters = _MockClustersGroup(owner=self)
         self.images = _MockImagesGroup(owner=self)
@@ -732,6 +735,53 @@ class MockNutanixClient:
         """
         self._counter = self._counter + 1
         rtnval = "{}-{:08d}".format(prefix, self._counter)
+        return rtnval
+
+    def get_entity(self, *, entity: str, entity_uuid: str, action: str,
+                   aspects: Any = None) -> Dict[str, Any]:
+        """
+            Return a deep copy of an entity's raw intent document (VMs only).
+
+            :param entity: The entity collection (``vms``).
+            :param entity_uuid: The entity uuid.
+            :param action: Description (unused).
+            :param aspects: Behaviour control (unused).
+
+            :returns: The raw entity dict.
+        """
+        for record in self.vms_state.values():
+            if record.uuid == entity_uuid:
+                raw = copy.deepcopy(record.raw)
+                raw.setdefault("api_version", "3.1.0")
+                raw["metadata"].setdefault("spec_version",
+                                           record.spec_version)
+                return raw
+        raise KeyError(entity_uuid)
+
+    def put_intent(self, *, entity: str, entity_uuid: str,
+                   payload: Dict[str, Any], action: str,
+                   aspects: Any = None) -> "_MockTaskHandle":
+        """
+            Replace an entity's intent spec (VMs only), recording the call.
+
+            :param entity: The entity collection (``vms``).
+            :param entity_uuid: The entity uuid.
+            :param payload: The full intent payload.
+            :param action: Description (unused).
+            :param aspects: Behaviour control (unused).
+
+            :returns: A completed task handle.
+        """
+        for record in self.vms_state.values():
+            if record.uuid == entity_uuid:
+                self.update_vm_calls = self.update_vm_calls + 1
+                self.last_put_payload = copy.deepcopy(payload)
+                resources = payload["spec"]["resources"]
+                record.num_vcpus = resources["num_sockets"]
+                record.memory_mib = resources["memory_size_mib"]
+                record.raw["spec"] = copy.deepcopy(payload["spec"])
+        rtnval = _MockTaskHandle(task_uuid=entity_uuid,
+                                 entity_uuid=entity_uuid)
         return rtnval
 
     def seed_cluster(self, *, name: str) -> str:
@@ -783,6 +833,16 @@ class RecordingVpnControlPlane:
         self.minted_authkey = minted_authkey
         self.deleted_device_ids: List[str] = []
         return
+
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects=None):
+        """
+            Hand out the fixed test auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
 
     def delete_device(self, *, device_id: str, aspects: Any) -> None:
         """

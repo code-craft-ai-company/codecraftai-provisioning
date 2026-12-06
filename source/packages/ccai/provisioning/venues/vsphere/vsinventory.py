@@ -63,9 +63,6 @@ class VsInventory:
         for instance in spec.instances:
             vm_name_to_neutral["{}-{}".format(run_id, instance.name)] = instance.name
 
-        pg_name_to_neutral: Dict[str, str] = {}
-        for subnet in spec.subnets:
-            pg_name_to_neutral["{}-{}".format(run_id, subnet.name)] = subnet.name
 
         for vm in self._ops.list_vms(aspects=aspects):
             vm_name = getattr(vm, "name", None)
@@ -83,15 +80,8 @@ class VsInventory:
                 attributes=attributes,
             ))
 
-        for net in self._ops.list_networks(aspects=aspects):
-            net_name = getattr(net, "name", None)
-            if net_name is None or net_name not in pg_name_to_neutral:
-                continue
-            out.append(ProvisionedResource(
-                kind="subnet", name=pg_name_to_neutral[net_name],
-                venue_id=getattr(net, "network", net_name),
-                attributes={"port_group": net_name},
-            ))
+        # Port groups are pre-provisioned, not owned by the run, so they
+        # are not part of the run's inventory.
 
         rtnval = out
         return rtnval

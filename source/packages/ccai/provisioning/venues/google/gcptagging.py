@@ -237,7 +237,10 @@ def owner_description(*, run_id: str, resource_name: str,
         run_id=run_id, resource_name=resource_name,
         resource_kind=resource_kind, extra=extra, defaults=defaults,
     )
-    payload: Dict[str, Any] = {"version": 1, "labels": labels}
+    # MYT-414: the neutral name is kept losslessly next to the sanitised
+    # labels so read-back returns the name the spec used.
+    payload: Dict[str, Any] = {"version": 1, "labels": labels,
+                               "name": resource_name}
     encoded = json.dumps(payload, sort_keys=True)
     rtnval = "{}{}".format(OWNER_DESCRIPTION_PREFIX, encoded)
     return rtnval
@@ -286,4 +289,37 @@ def parse_owner_labels(*, description: Optional[str]
         out[str(key)] = str(labels[key])
 
     rtnval = out
+    return rtnval
+
+
+def owner_resource_name(*, description: Optional[str],
+                        labels: Optional[Dict[str, str]] = None) -> str:
+    """
+        The neutral resource name of an owned resource (MYT-414).
+
+        The original name stored in the ``description`` payload wins; the
+        sanitised ``ccai_resource-name`` label is the fallback for resources
+        created before the name was recorded.
+
+        :param description: The resource ``description`` (may be None).
+        :param labels: The resource labels (or the parsed description
+                       labels), used as the fallback.
+
+        :returns: The name, or "" when neither source carries one.
+    """
+    if description is not None and \
+            description.startswith(OWNER_DESCRIPTION_PREFIX):
+        try:
+            payload = json.loads(description[len(OWNER_DESCRIPTION_PREFIX):])
+        except (ValueError, TypeError):
+            payload = None
+        if isinstance(payload, dict):
+            name = payload.get("name", None)
+            if isinstance(name, str) and len(name) > 0:
+                rtnval = name
+                return rtnval
+    source = labels
+    if source is None:
+        source = parse_owner_labels(description=description) or {}
+    rtnval = source.get(RESOURCE_NAME_LABEL_KEY, "")
     return rtnval

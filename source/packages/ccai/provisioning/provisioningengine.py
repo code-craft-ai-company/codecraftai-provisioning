@@ -70,6 +70,9 @@ from ccai.provisioning.pipelineplan import (
     PipelinePlan, MultiVenueProvisioningPlan
 )
 from ccai.provisioning.pipelinestage import PipelineStage
+from ccai.provisioning.provisioningapplyerror import (
+    ProvisioningApplyError
+)
 from ccai.provisioning.provisioningverifyerror import (
     ProvisioningVerifyError
 )
@@ -82,6 +85,7 @@ from ccai.provisioning.landscape.landscapeemitter import LandscapeEmitter
 from ccai.provisioning.preemption.preemptionhandler import (
     handle_preemption
 )
+from ccai.provisioning.venues.destroysweep import DestroySweep
 
 
 logger = logging.getLogger(__name__)
@@ -163,6 +167,10 @@ class ProvisioningEngine:
         self._inventory: Dict[str, List[ProvisionedResource]] = {}
         self._plan: Optional[PipelinePlan] = None
         self._landscape: Optional[Dict[str, Any]] = None
+
+        # One venue apply() per engine apply (MYT-074): the result is
+        # partitioned across the three apply stages.
+        self._venue_apply_cache: Dict[str, ProvisioningResult] = {}
 
         return
 
@@ -249,6 +257,7 @@ class ProvisioningEngine:
             :param aspects: ProvisioningAspects.
             :raises: SchemaSemanticError
         """
+        self._seed_runid(aspects=aspects)
         self._log_stage(stage=PipelineStage.LOAD_VALIDATE, event="enter")
         self._resolve_bootstrap_secrets()
         for venue_name, provisioner in self._registry.items():
@@ -325,6 +334,9 @@ class ProvisioningEngine:
 
             :returns: A MultiVenueProvisioningPlan.
         """
+        # D42 P6: every venue verb sees the engine's run id, with or without
+        # a state store, starting with PLAN.
+        self._seed_runid(aspects=aspects)
         self.validate(aspects=aspects)
 
         self._log_stage(stage=PipelineStage.PLAN, event="enter")
@@ -350,6 +362,8 @@ class ProvisioningEngine:
 
             :returns: Per-venue ProvisioningResult map.
         """
+        self._seed_runid(aspects=aspects)
+
         # Populate self._plan; the returned plan is consumed via self._plan.
         self.plan(aspects=aspects)
 
@@ -358,31 +372,56 @@ class ProvisioningEngine:
             return rtnval
 
         if self._state_store is not None:
-            self._state_store.create_run(runid=self._runid,
-                                         venues=self._registry.names())
-            # Seed the runid onto the aspects so a destroy issued with the
-            # same aspects object after this apply (a state store is wired)
-            # can locate the persisted inventory instead of raising.
-            if aspects.runid is None:
-                aspects.runid = self._runid
+            self._state_store.create_run(
+                runid=self._runid, venues=self._registry.names(),
+                lock_timeout_seconds=aspects.lock_timeout_seconds,
+            )
 
-        # Secrets resolved at LOAD_VALIDATE are bound for every apply
-        # stage so venue renderers can read them without any plumbing.
-        secrets = self._resolve_bootstrap_secrets()
-        with bind_bootstrap_secrets(secrets):
-            self._stage_apply_networking(aspects=aspects)
-            self._stage_apply_compute(aspects=aspects)
-            self._stage_apply_dns_storage_lb(aspects=aspects)
-            self._stage_bootstrap_vpn(aspects=aspects)
-            self._stage_verify(aspects=aspects)
-            self._stage_emit_landscape_inventory(aspects=aspects)
-
-        if self._state_store is not None:
-            self._persist_state()
-            self._state_store.mark_finished(runid=self._runid,
-                                            status=RunStatus.APPLIED)
+        # D42 P3 / MYT-399: whatever happens in the stages, the state reached
+        # so far is persisted and the run is marked APPLIED or FAILED.  No
+        # handler: the original exception (including ConfigurationError /
+        # SemanticError) propagates unchanged out of the ``finally``.
+        succeeded = False
+        try:
+            # Secrets resolved at LOAD_VALIDATE are bound for every apply
+            # stage so venue renderers can read them without any plumbing.
+            secrets = self._resolve_bootstrap_secrets()
+            with bind_bootstrap_secrets(secrets):
+                self._venue_apply_cache = {}
+                self._stage_apply_networking(aspects=aspects)
+                self._stage_apply_compute(aspects=aspects)
+                self._stage_apply_dns_storage_lb(aspects=aspects)
+                self._venue_apply_cache = {}
+                self._raise_on_venue_errors()
+                self._stage_bootstrap_vpn(aspects=aspects)
+                self._stage_verify(aspects=aspects)
+                self._stage_emit_landscape_inventory(aspects=aspects)
+            succeeded = True
+        finally:
+            if self._state_store is not None:
+                self._persist_state()
+                status = RunStatus.APPLIED if succeeded else RunStatus.FAILED
+                self._state_store.mark_finished(
+                    runid=self._runid, status=status,
+                    lock_timeout_seconds=aspects.lock_timeout_seconds,
+                )
 
         rtnval = self._results
+        return rtnval
+
+    def take_generated_secrets(self) -> Dict[str, str]:
+        """
+            Hand the operator the secrets venues generated during apply (for
+            example Windows admin passwords, MYT-010) and forget them.  They
+            are never written to the state store.
+
+            :returns: Map of ``<venue>/<instance>/<purpose>`` to secret
+                      (empty when nothing was generated or already taken).
+        """
+        if self._bootstrap_secrets is None:
+            rtnval: Dict[str, str] = {}
+            return rtnval
+        rtnval = self._bootstrap_secrets.take_generated_secrets()
         return rtnval
 
     def destroy(self, *, aspects: ProvisioningAspects) -> None:
@@ -390,11 +429,13 @@ class ProvisioningEngine:
             Tear down every venue in reverse registration order.
 
             Requires ``aspects.confirm = True``.  When ``aspects.runid`` is
-            set, the inventory is loaded from the persisted state store
-            before dispatching to each provisioner's destroy.
+            not set it is seeded with the engine's run id (a state store
+            requires it to be set explicitly).  Every venue is attempted;
+            failures are raised together afterwards and the run is then not
+            marked destroyed.
 
             :param aspects: ProvisioningAspects.
-            :raises: SchemaSemanticError
+            :raises: SchemaSemanticError, ProvisioningDestroyError
         """
         if aspects.confirm is not True:
             raise SchemaSemanticError(
@@ -407,11 +448,21 @@ class ProvisioningEngine:
                 "a state store is configured."
             )
 
+        self._seed_runid(aspects=aspects)
+
+        # D42 P3: every venue is swept even when an earlier one fails; the
+        # failures are raised together and the run is NOT marked destroyed.
+        sweep = DestroySweep(venue_name="<engine>")
         for venue_name, provisioner in reversed(self._registry.items()):
-            provisioner.destroy(aspects=aspects)
+            sweep.run(step="venue {}".format(venue_name),
+                      func=lambda p=provisioner: p.destroy(aspects=aspects))
+        sweep.raise_if_failed()
 
         if self._state_store is not None and aspects.runid is not None:
-            self._state_store.mark_destroyed(runid=aspects.runid)
+            self._state_store.mark_destroyed(
+                runid=aspects.runid,
+                lock_timeout_seconds=aspects.lock_timeout_seconds,
+            )
 
         return
 
@@ -424,6 +475,7 @@ class ProvisioningEngine:
 
             :returns: Per-venue inventory map.
         """
+        self._seed_runid(aspects=aspects)
         rtnval: Dict[str, List[ProvisionedResource]] = {}
         for venue_name, provisioner in self._registry.items():
             rtnval[venue_name] = provisioner.inventory(aspects=aspects)
@@ -450,9 +502,9 @@ class ProvisioningEngine:
         """
         self._log_stage(stage=PipelineStage.APPLY_NETWORKING, event="enter")
         for venue_name, provisioner in self._registry.items():
-            result = provisioner.apply_subset(
-                kinds=list(self._NETWORKING_KINDS),
-                aspects=aspects,
+            result = self._apply_venue_stage(
+                venue_name=venue_name, provisioner=provisioner,
+                stage="networking", aspects=aspects,
             )
             self._merge_result(venue=venue_name, partial=result)
         self._log_stage(stage=PipelineStage.APPLY_NETWORKING, event="exit")
@@ -467,9 +519,9 @@ class ProvisioningEngine:
         """
         self._log_stage(stage=PipelineStage.APPLY_COMPUTE, event="enter")
         for venue_name, provisioner in self._registry.items():
-            result = provisioner.apply_subset(
-                kinds=list(self._COMPUTE_KINDS),
-                aspects=aspects,
+            result = self._apply_venue_stage(
+                venue_name=venue_name, provisioner=provisioner,
+                stage="compute", aspects=aspects,
             )
             result = self._handle_apply_preemptions(
                 venue_name=venue_name, provisioner=provisioner,
@@ -491,9 +543,9 @@ class ProvisioningEngine:
             event="enter",
         )
         for venue_name, provisioner in self._registry.items():
-            result = provisioner.apply_subset(
-                kinds=list(self._DNS_STORAGE_LB_KINDS),
-                aspects=aspects,
+            result = self._apply_venue_stage(
+                venue_name=venue_name, provisioner=provisioner,
+                stage="dns_storage_lb", aspects=aspects,
             )
             self._merge_result(venue=venue_name, partial=result)
         self._log_stage(
@@ -532,8 +584,14 @@ class ProvisioningEngine:
         for venue_name, result in self._results.items():
             provisioner = self._registry.get(name=venue_name)
             inv = {r.name for r in self._inventory.get(venue_name, [])}
+            # MYT-075: only kinds the venue's inventory enumerates can be
+            # checked; a DNS upsert or a shared-filesystem attach is never
+            # listed by inventory and is not "missing".
+            verifiable = provisioner.inventory_kinds()
             for created in result.created:
                 if created.name in inv:
+                    continue
+                if verifiable is not None and created.kind not in verifiable:
                     continue
                 if created.kind != "instance":
                     missing.append("{}/{}".format(venue_name, created.name))
@@ -599,6 +657,105 @@ class ProvisioningEngine:
     # Internal helpers
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _overrides_apply_subset(provisioner: CloudProvisioner) -> bool:
+        """
+            Whether a venue implements its own kind-scoped ``apply_subset``.
+
+            :param provisioner: The venue provisioner.
+
+            :returns: True when ``apply_subset`` is overridden.
+        """
+        impl = getattr(type(provisioner), "apply_subset", None)
+        rtnval = impl is not CloudProvisioner.apply_subset
+        return rtnval
+
+    def _apply_venue_stage(self, *, venue_name: str,
+                           provisioner: CloudProvisioner, stage: str,
+                           aspects: ProvisioningAspects) -> ProvisioningResult:
+        """
+            Return one apply stage's share of a venue's apply result.
+
+            A venue with a real kind-scoped ``apply_subset`` is asked per
+            stage.  Every other venue's ``apply()`` runs exactly once per
+            engine apply (the base ``apply_subset`` re-ran the whole apply for
+            each stage and its filter dropped the instances, volumes and
+            buckets created by the first run, MYT-074); its result is split
+            by kind: networking kinds, compute kinds (with the venue's skipped
+            names and errors, so preemption errors reach the compute-stage
+            handler once), and every remaining kind in the last stage so no
+            kind is dropped.
+
+            :param venue_name: Venue name.
+            :param provisioner: The venue provisioner.
+            :param stage: "networking", "compute" or "dns_storage_lb".
+            :param aspects: ProvisioningAspects.
+
+            :returns: The stage's ProvisioningResult.
+        """
+        stage_kinds = {
+            "networking": self._NETWORKING_KINDS,
+            "compute": self._COMPUTE_KINDS,
+            "dns_storage_lb": self._DNS_STORAGE_LB_KINDS,
+        }
+        if self._overrides_apply_subset(provisioner):
+            rtnval = provisioner.apply_subset(kinds=list(stage_kinds[stage]),
+                                              aspects=aspects)
+            return rtnval
+
+        full = self._venue_apply_cache.get(venue_name, None)
+        if full is None:
+            full = provisioner.apply(aspects=aspects)
+            self._venue_apply_cache[venue_name] = full
+
+        early = set(self._NETWORKING_KINDS) | set(self._COMPUTE_KINDS)
+
+        def _wanted(kind: str) -> bool:
+            if stage == "dns_storage_lb":
+                rtnval = kind not in early
+                return rtnval
+            rtnval = kind in stage_kinds[stage]
+            return rtnval
+
+        created = [r for r in full.created if _wanted(r.kind)]
+        updated = [r for r in full.updated if _wanted(r.kind)]
+        skipped: List[Any] = []
+        errors: List[Any] = []
+        if stage == "compute":
+            skipped = list(full.skipped)
+            errors = list(full.errors)
+        rtnval = ProvisioningResult(created=created, updated=updated,
+                                    skipped=skipped, errors=errors)
+        return rtnval
+
+    def _raise_on_venue_errors(self) -> None:
+        """
+            Fail the run when a venue reported apply errors (MYT-400).
+
+            Preemption errors were consumed by the compute stage; anything
+            left is a resource that was not created.
+
+            :raises: ProvisioningApplyError
+        """
+        failed: Dict[str, List[Any]] = {}
+        for venue_name, result in self._results.items():
+            if len(result.errors) > 0:
+                failed[venue_name] = list(result.errors)
+        if len(failed) == 0:
+            return
+        err_msg_lines = ["Apply finished with venue errors; the run is "
+                         "marked failed."]
+        for venue_name, errors in failed.items():
+            for entry in errors:
+                if isinstance(entry, dict):
+                    text = "{}: {}".format(entry.get("resource", "?"),
+                                           entry.get("error", entry))
+                else:
+                    text = str(entry)
+                err_msg_lines.append("    {}/{}".format(venue_name, text))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise ProvisioningApplyError(err_msg, errors=failed)
+
     def _merge_result(self, *, venue: str,
                       partial: ProvisioningResult) -> None:
         """
@@ -644,11 +801,13 @@ class ProvisioningEngine:
                       as an instance in the spec.
         """
         for entry in self._spec.get("instances", []):
-            if entry.get("name", None) != name:
-                continue
             if isinstance(entry, CloudInstance):
+                if entry.name != name:
+                    continue
                 rtnval: Optional[CloudInstance] = entry
                 return rtnval
+            if not isinstance(entry, dict) or entry.get("name", None) != name:
+                continue
             try:
                 rtnval = CloudInstance.from_dict(entry)
             except SchemaValidationError:
@@ -815,6 +974,18 @@ class ProvisioningEngine:
             skipped=list(result.skipped), errors=kept_errors,
         )
         return rtnval
+
+    def _seed_runid(self, *, aspects: ProvisioningAspects) -> None:
+        """
+            Seed ``aspects.runid`` with the engine's run id when unset
+            (D42 P6), so every venue verb sees the run id whether or not a
+            state store is configured.  A run id the caller set is kept.
+
+            :param aspects: ProvisioningAspects.
+        """
+        if aspects.runid is None:
+            aspects.runid = self._runid
+        return
 
     def _log_stage(self, *, stage: PipelineStage, event: str) -> None:
         """

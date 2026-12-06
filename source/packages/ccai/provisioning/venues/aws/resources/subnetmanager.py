@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from ccai.restclient.aws.awserror import ClientError
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudsubnet import CloudSubnet
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
@@ -268,17 +269,21 @@ class SubnetManager:
         rtnval = rt_id
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned subnet + route table for the run.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed subnet ids.
         """
         client = self._ec2()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(venue_name="aws")
 
         owner_only = [
             {"Name": "tag:ccai:owned-by",
@@ -303,24 +308,23 @@ class SubnetManager:
                         # Best-effort disassociate; the association may already be gone, and the
                         # route table delete below is attempted either way.
                         pass
-            try:
-                client.delete_route_table(RouteTableId=rt_id)
-            except Exception:
-                # Best-effort teardown; a failed delete must not stop the remaining
-                # resources of the run from being torn down.
-                pass
+            local_sweep.run(
+                step="route table {}".format(rt_id),
+                func=lambda rt_id=rt_id: client.delete_route_table(
+                    RouteTableId=rt_id))
 
         subnet_resp = client.describe_subnets(Filters=owner_only)
         for subnet in subnet_resp.get("Subnets", []):
             sub_id = subnet.get("SubnetId", "")
-            try:
-                client.delete_subnet(SubnetId=sub_id)
+            done = local_sweep.attempt(
+                step="subnet {}".format(sub_id),
+                func=lambda sub_id=sub_id: client.delete_subnet(
+                    SubnetId=sub_id))
+            if done:
                 deleted.append(sub_id)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

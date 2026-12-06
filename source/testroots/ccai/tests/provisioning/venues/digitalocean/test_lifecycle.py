@@ -68,6 +68,23 @@ class _RecordingVPN:
         self.minted_authkey: str = "tskey-test"
         return
 
+    def mint_authkey(self, *, reusable: bool, ephemeral: bool, tags: list,
+                     ttl_seconds: int, aspects=None) -> str:
+        """
+            Mint the deterministic key (IVPNControlPlane protocol; MYT-081,
+            D42 P5).
+        """
+        rtnval = self.minted_authkey
+        return rtnval
+
+    def list_devices(self, *, aspects=None) -> list:
+        """
+            No registered devices.
+        """
+        rtnval: list = []
+        return rtnval
+
+
     def delete_device(self, *, device_id: str, aspects) -> None:
         """
             Record the deletion.
@@ -319,9 +336,10 @@ def test_apply_idempotent(venue, credential, region_config, with_vpn,
     aspects = ProvisioningAspects(runid="idem01", verify_timeout=5.0,
                                   verify_interval=0.01)
     spec = basic_spec(with_vpn=with_vpn, with_dns=with_dns)
+    # MYT-081 (D42 P5): a vpn_join needs a control plane to mint its key.
     provisioner = _provisioner(
         venue=venue, credential=credential, region_config=region_config,
-        do_client=client, spec=spec,
+        do_client=client, spec=spec, vpn_control_plane=_RecordingVPN(),
     )
     provisioner.apply(aspects=aspects)
     second = provisioner.apply(aspects=aspects)
@@ -345,9 +363,10 @@ def test_destroy_is_inverse_of_apply(venue, credential, region_config,
     confirm = ProvisioningAspects(runid="inv01", confirm=True,
                                   verify_timeout=5.0, verify_interval=0.01)
     spec = basic_spec(with_vpn=with_vpn, with_dns=with_dns)
+    # MYT-081 (D42 P5): a vpn_join needs a control plane to mint its key.
     provisioner = _provisioner(
         venue=venue, credential=credential, region_config=region_config,
-        do_client=client, spec=spec,
+        do_client=client, spec=spec, vpn_control_plane=_RecordingVPN(),
     )
     provisioner.apply(aspects=aspects)
     provisioner.destroy(aspects=confirm)

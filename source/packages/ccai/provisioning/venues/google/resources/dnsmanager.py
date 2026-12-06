@@ -101,22 +101,18 @@ class DnsManager:
             :param desired: The CloudDnsRecord to remove.
             :param aspects: Aspects.
         """
+        # A failed delete is surfaced to the destroy sweep (D42 P3).
         client = self._client()
-        try:
-            zone = client.zone(desired.zone)
-            changes = zone.changes()
-            pending = 0
-            for record in zone.list_resource_record_sets():
-                if (record.name == desired.name
-                        and record.record_type == desired.record_type):
-                    changes.delete_record_set(record)
-                    pending += 1
-            if pending > 0:
-                changes.create()
-        except Exception:
-            # Best-effort teardown of the DNS record; a record that cannot be deleted
-            # must not stop the remaining resources of the run from being torn down.
-            pass
+        zone = client.zone(desired.zone)
+        changes = zone.changes()
+        pending = 0
+        for record in zone.list_resource_record_sets():
+            if (record.name == desired.name
+                    and record.record_type == desired.record_type):
+                changes.delete_record_set(record)
+                pending += 1
+        if pending > 0:
+            changes.create()
         return
 
     def list_owned(self, *, run_id: str) -> List[ProvisionedResource]:

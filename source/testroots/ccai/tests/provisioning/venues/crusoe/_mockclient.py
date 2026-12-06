@@ -14,7 +14,9 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional, Tuple
 
+from ccai.errors.exceptions import SemanticError
 from ccai.restclient.crusoe.model.crusoedisk import CrusoeDisk
+
 from ccai.restclient.crusoe.model.crusoeplacementgroup import (
     CrusoePlacementGroup
 )
@@ -95,7 +97,18 @@ class _MockSubnets:
         self._counter = counter
         return
 
-    def create(self, *, spec: Any) -> CrusoeSubnet:
+    # restclient-crusoe 1.3.0: subnet calls are project-scoped and refuse
+    # a missing project id (SemanticError) (NEW-B1).
+    @staticmethod
+    def _require_project_id(project_id: Any) -> None:
+        if project_id is None or len(str(project_id)) == 0:
+            raise SemanticError("subnet calls require project_id")
+        return
+
+    def create(self, *, spec: Any,
+               project_id: Optional[str] = None) -> CrusoeSubnet:
+        self._require_project_id(project_id or getattr(spec, "project_id",
+                                                       None))
         subnet_id = self._counter.next(prefix="sn")
         record = CrusoeSubnet(subnet_id=subnet_id, name=spec.name,
                               cidr=spec.cidr, vpc_id=spec.vpc_id,
@@ -104,11 +117,15 @@ class _MockSubnets:
         self._store[subnet_id] = record
         return record
 
-    def list(self, *, vpc_id: str) -> List[CrusoeSubnet]:
+    def list(self, *, vpc_id: str,
+             project_id: Optional[str] = None) -> List[CrusoeSubnet]:
+        self._require_project_id(project_id)
         rtnval = [r for r in self._store.values() if r.vpc_id == vpc_id]
         return rtnval
 
-    def delete(self, *, vpc_id: str, subnet_id: str) -> None:
+    def delete(self, *, vpc_id: str, subnet_id: str,
+               project_id: Optional[str] = None) -> None:
+        self._require_project_id(project_id)
         self._store.pop(subnet_id, None)
         return
 

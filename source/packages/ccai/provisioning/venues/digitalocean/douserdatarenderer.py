@@ -12,12 +12,17 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Optional
+from typing import Any, Optional
+
 
 from ccai.provisioning.cloudinit.bootstraprenderer import (
     render_instance_user_data
 )
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+
 
 
 class DoUserDataRenderer:
@@ -37,21 +42,25 @@ class DoUserDataRenderer:
         return
 
     def render(self, *, instance: CloudInstance,
-               authkey: Optional[str] = None) -> str:
+               authkey: Optional[str] = None, index: int = 0,
+               run_id: Any = None) -> str:
         """
             Render the ``user_data`` body for a Droplet.
 
             :param instance: The neutral CloudInstance.
             :param authkey: Optional minted VPN auth key / connector token.
+            :param index: The instance's position in the spec.
+            :param run_id: The provisioning run id.
+
 
             :returns: The cloud-init ``user_data`` string (empty when there
                       is neither a raw script nor a vpn_join spec).
         """
         rendered_hostname: Optional[str] = None
         if instance.vpn_join is not None:
-            rendered_hostname = instance.vpn_join.hostname_template.replace(
-                "{instance_name}", instance.name
-            )
+            # MYT-418: the documented token context.
+            rendered_hostname = render_instance_hostname(
+                instance=instance, index=index, run_id=run_id)
 
         # The shared composer folds VPN join, Python environments and the
         # raw user_data_script (as a trailing runcmd entry) into one

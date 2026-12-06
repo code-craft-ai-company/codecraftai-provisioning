@@ -24,7 +24,7 @@ from ccai.provisioning.venues.runpod.rpapplystages import RpApplyStages
 from ccai.provisioning.venues.runpod.rperrors import (
     ConfirmationRequiredError, RpCapacityError, RpValidationError
 )
-from ccai.provisioning.venues.runpod.rpnaming import pod_name
+from ccai.provisioning.venues.runpod.rpnaming import run_pod_name
 
 from ccai.tests.provisioning.venues.runpod.testsupport import (
     FakeGpuType, FakePod, MockRunpodClient, MockVpnControlPlane, TEST_RUN_ID,
@@ -32,7 +32,7 @@ from ccai.tests.provisioning.venues.runpod.testsupport import (
 )
 
 
-_RUN_SHORT = TEST_RUN_ID[0:8]
+_TRAINER_POD = run_pod_name(workload_name="trainer", run_id=TEST_RUN_ID)
 
 
 # ----------------------------------------------------------------------
@@ -201,8 +201,7 @@ def test_plan_flags_gpu_drift_as_update():
     """
     spec = make_spec(jobs=[make_gpu_job()])
     drifted = FakePod(pod_id="pod-old",
-                      name=pod_name(workload_name="trainer",
-                                    run_id_short=_RUN_SHORT),
+                      name=_TRAINER_POD,
                       gpu_type_id="NVIDIA A40")
     client = MockRunpodClient(pods=[drifted])
     provisioner = make_provisioner(spec=spec, runpod_client=client)
@@ -299,8 +298,7 @@ def test_apply_update_without_confirm_raises():
 
     spec = make_spec(jobs=[make_gpu_job()])
     drifted = FakePod(pod_id="pod-old",
-                      name=pod_name(workload_name="trainer",
-                                    run_id_short=_RUN_SHORT),
+                      name=_TRAINER_POD,
                       gpu_type_id="NVIDIA A40")
     client = MockRunpodClient(pods=[drifted])
     provisioner = make_provisioner(spec=spec, runpod_client=client)

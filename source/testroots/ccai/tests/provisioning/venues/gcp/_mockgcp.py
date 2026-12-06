@@ -56,6 +56,15 @@ class _FakeOperation:
 _INT_FIELDS = ("id", "size_gb", "disk_size_gb")
 
 
+def _normalize(name: str) -> str:
+    """
+        Spelling-insensitive field name (restclient-google matches
+        ``machine_type`` to ``machineType`` the same way).
+    """
+    rtnval = name.replace("_", "").lower()
+    return rtnval
+
+
 class _ProtoLike:
     """
         Attribute-addressable view over a stored resource dict, with
@@ -87,6 +96,14 @@ class _ProtoLike:
             raise AttributeError(name)
 
         body = object.__getattribute__(self, "_body")
+        # Like restclient-google's response objects, match the snake_case
+        # attribute against the camelCase REST name the venue sent (NEW-A3).
+        if name not in body:
+            wanted = _normalize(name)
+            for key in body:
+                if _normalize(key) == wanted:
+                    name = key
+                    break
         if name in body:
             value = body[name]
             if isinstance(value, dict) is True:
@@ -203,7 +220,7 @@ class _ResourceStore:
         rtnval = _FakeOperation()
         return rtnval
 
-    def delete(self, **kwargs: Any) -> None:
+    def delete(self, **kwargs: Any) -> Any:
         """
             Remove a stored resource dict.
 
@@ -213,17 +230,22 @@ class _ResourceStore:
         name = kwargs.get(self._key_param, "")
         scope = kwargs.get("zone", kwargs.get("region", "global"))
         self._items.pop(self._store_key(name=name, scope=scope), None)
-        return
+        # Compute deletes answer with an operation the venue waits on.
+        rtnval = _FakeOperation()
+        return rtnval
 
     def list(self, **kwargs: Any) -> List[Dict[str, Any]]:
         """
-            Return every stored resource dict.
+            Return the stored resource dicts of the requested scope.
 
-            :param kwargs: Ignored scope arguments.
+            :param kwargs: Optional ``zone`` / ``region`` scope.
 
             :returns: A list of resource dicts.
         """
-        rtnval = [_ProtoLike(body=body) for body in self._items.values()]
+        # Like the API, a zonal / regional list only answers for its scope.
+        scope = kwargs.get("zone", kwargs.get("region", None))
+        rtnval = [_ProtoLike(body=body) for key, body in self._items.items()
+                  if scope is None or key.startswith("{}::".format(scope))]
         return rtnval
 
 
@@ -298,7 +320,7 @@ class FakeTpuClient:
         rtnval = _FakeOperation()
         return rtnval
 
-    def delete_node(self, *, name: str) -> None:
+    def delete_node(self, *, name: str) -> Any:
         """
             Remove a stored TPU node dict.
 
@@ -306,7 +328,8 @@ class FakeTpuClient:
         """
         self.delete_calls += 1
         self._nodes.pop(name, None)
-        return
+        rtnval = _FakeOperation()
+        return rtnval
 
     def list_nodes(self, *, parent: str) -> List[Dict[str, Any]]:
         """

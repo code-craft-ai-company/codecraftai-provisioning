@@ -12,7 +12,10 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import os
+
 from typing import Any, Dict, List, Optional
+
 
 from ccai.provisioning.venuedrivers import require_venue_driver
 
@@ -33,11 +36,99 @@ from ccai.provisioning.model.cloud.provisionedresource import (
 from ccai.provisioning.venues.hyperv.hvcloudinitrenderer import (
     HvCloudInitRenderer
 )
+from ccai.provisioning.cloudinit.nocloudisobuilder import build_iso_image
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+
+from ccai.provisioning.venues.hyperv.hverrors import HvValidationError
 from ccai.provisioning.venues.hyperv.hvhostconfig import HvHostConfig
+
 from ccai.provisioning.venues.hyperv.hvnotestranslator import (
     HvNotesTranslator
 )
 from ccai.provisioning.venues.hyperv.hvresolver import HvResolver
+from ccai.provisioning.venues.runscope import raise_foreign_resource_conflict
+
+
+
+
+#: Guest path of the Windows first-boot script injected into the boot VHDX.
+SETUP_COMPLETE_GUEST_PATH = "Windows/Setup/Scripts/SetupComplete.cmd"
+
+
+def client_can_write_host_files(*, client: Any) -> bool:
+    """
+        Whether the Hyper-V client can write a file on the host.
+
+        The NoCloud ``cidata`` ISO is built locally and must be written to
+        the host before it is attached.  codecraftai-interop-hyperv 1.3.0
+        has no host-side write (upstream follow-up, D11 / D42); a client
+        offering ``host.write_file(*, path, content, aspects)`` enables it.
+
+        :param client: The HypervClient interop client.
+
+        :returns: True when ``client.host.write_file`` is callable.
+    """
+    write = getattr(getattr(client, "host", None), "write_file", None)
+    rtnval = write is not None and callable(write)
+    return rtnval
+
+
+def client_can_inject_vhdx_files(*, client: Any) -> bool:
+    """
+        Whether the Hyper-V client can place a file inside a VHDX (the
+        Windows ``SetupComplete.cmd`` route); absent in interop-hyperv 1.3.0.
+
+        :param client: The HypervClient interop client.
+
+        :returns: True when ``client.vhdx.inject_file`` is callable.
+    """
+    inject = getattr(getattr(client, "vhdx", None), "inject_file", None)
+    rtnval = inject is not None and callable(inject)
+    return rtnval
+
+
+def instance_needs_bootstrap_file(*, instance: Any, is_windows: bool) -> bool:
+    """
+        Whether an instance's bootstrap needs a file delivered to the host
+        (a ``cidata`` ISO for Linux, ``SetupComplete.cmd`` for Windows).
+
+        :param instance: The neutral CloudInstance.
+        :param is_windows: Whether the guest is a Windows family.
+
+        :returns: True when the instance declares bootstrap content.
+    """
+    if is_windows is True:
+        rtnval = instance.vpn_join is not None
+        return rtnval
+    rtnval = (instance.keypair is not None
+              or instance.vpn_join is not None
+              or instance.user_data_script is not None
+              or bool(instance.python_environments))
+    return rtnval
+
+
+def render_join_hostname(*, instance: Any, index: int, run_id: str) -> str:
+    """
+        Render an instance's VPN join hostname from its
+        ``vpn_join.hostname_template`` (MYT-418).
+
+        Documented template tokens: ``{name}`` (the instance name),
+        ``{instance_name}`` (alias of ``{name}``), ``{index}`` (the
+        instance's position in the spec) and ``{run_id}``.  Used at apply
+        (guest hostname) and at destroy (VPN de-registration by hostname).
+
+        :param instance: The neutral CloudInstance (with ``vpn_join``).
+        :param index: The instance's position in ``spec.instances``.
+        :param run_id: The provisioning run identifier.
+
+        :returns: The rendered, DNS-normalised hostname.
+    """
+    rtnval = render_instance_hostname(instance=instance, index=index,
+                                      run_id=run_id)
+    return rtnval
+
 
 
 class HvApplyStages:
@@ -110,6 +201,32 @@ class HvApplyStages:
         rtnval = switch_state
         return rtnval
 
+    def require_owned_vms(self, *, spec: Any, run_id: str,
+                          aspects: Any) -> None:
+        """
+            Refuse a host VM that carries a spec instance's name but not this
+            run's Notes envelope: a foreign same-named VM is never adopted
+            or resized (MYT-417, D42 P2).
+
+            :param spec: The HypervSpec.
+            :param run_id: The provisioning run identifier.
+            :param aspects: The AspectsRunner.
+
+            :returns: ``None``.
+
+            :raises: ProvisioningOwnershipError for the first foreign VM.
+        """
+        wanted = set(inst.name for inst in spec.instances)
+        for vm in self._client.vms.list_vms(aspects=aspects):
+            if vm.name not in wanted:
+                continue
+            if self._notes.owned_by(notes_str=vm.notes, run_id=run_id):
+                continue
+            raise_foreign_resource_conflict(
+                kind="instance", name=vm.name, marker=vm.notes,
+                run_id=run_id, venue_name="hyperv")
+        return
+
     def apply_vms(self, *, spec: Any, run_id: str,
                   switch_state: Dict[str, Any],
                   created: List[ProvisionedResource],
@@ -132,34 +249,45 @@ class HvApplyStages:
 
             :returns: ``None``.
         """
+        # MYT-417: only this run's VMs are adopted / reconciled.
+        self.require_owned_vms(spec=spec, run_id=run_id, aspects=aspects)
         existing_vms: Dict[str, Any] = {}
         for vm in self._client.vms.list_vms(aspects=aspects):
             existing_vms[vm.name] = vm
+
 
         keypair_index: Dict[str, Any] = {}
         for keypair in spec.keypairs:
             keypair_index[keypair.name] = keypair
 
-        for inst in spec.instances:
+        for index, inst in enumerate(spec.instances):
+            rendered_hostname = inst.name
+            if inst.vpn_join is not None:
+                rendered_hostname = render_join_hostname(
+                    instance=inst, index=index, run_id=run_id)
             existing = existing_vms.get(inst.name, None)
             if existing is not None:
+
                 resized = self._reconcile_vm(inst=inst, existing=existing,
                                              aspects=aspects)
                 if resized is not None:
                     updated.append(resized)
                 else:
                     skipped.append(inst.name)
-                self._record_vpn(instance=inst, vpn_records=vpn_records)
+                self._record_vpn(instance=inst, vpn_records=vpn_records,
+                                 rendered_hostname=rendered_hostname)
                 continue
 
             self._create_vm(inst=inst, run_id=run_id,
                             switch_state=switch_state,
                             keypair_index=keypair_index,
-                            vpn_authkeys=vpn_authkeys, aspects=aspects)
+                            vpn_authkeys=vpn_authkeys, aspects=aspects,
+                            rendered_hostname=rendered_hostname)
             created.append(ProvisionedResource(
                 kind="instance", name=inst.name, venue_id=inst.name,
                 attributes={}, tags={}))
-            self._record_vpn(instance=inst, vpn_records=vpn_records)
+            self._record_vpn(instance=inst, vpn_records=vpn_records,
+                             rendered_hostname=rendered_hostname)
 
         for vol in spec.volumes:
             vhdx_path = self._volume_path(volume_name=vol.name)
@@ -187,7 +315,8 @@ class HvApplyStages:
     def _create_vm(self, *, inst: Any, run_id: str,
                    switch_state: Dict[str, Any],
                    keypair_index: Dict[str, Any],
-                   vpn_authkeys: Dict[str, str], aspects: Any) -> None:
+                   vpn_authkeys: Dict[str, str], aspects: Any,
+                   rendered_hostname: Optional[str] = None) -> None:
         """
             Create and bring up a single VM.
 
@@ -197,6 +326,8 @@ class HvApplyStages:
             :param keypair_index: Map of keypair name -> CloudKeyPair.
             :param vpn_authkeys: Map of instance name -> minted auth key.
             :param aspects: The AspectsRunner.
+            :param rendered_hostname: The guest hostname (defaults to the
+                instance name).
 
             :returns: ``None``.
         """
@@ -246,7 +377,9 @@ class HvApplyStages:
 
         self._deliver_cloud_init(inst=inst, is_windows=is_windows,
                                  keypair_index=keypair_index,
-                                 vpn_authkeys=vpn_authkeys, aspects=aspects)
+                                 vpn_authkeys=vpn_authkeys, aspects=aspects,
+                                 rendered_hostname=rendered_hostname,
+                                 boot_vhdx=boot_vhdx)
 
         self._client.vms.start_vm(name=inst.name, aspects=aspects)
         return
@@ -306,28 +439,48 @@ class HvApplyStages:
     def _deliver_cloud_init(self, *, inst: Any, is_windows: bool,
                             keypair_index: Dict[str, Any],
                             vpn_authkeys: Dict[str, str],
-                            aspects: Any) -> None:
+                            aspects: Any,
+                            rendered_hostname: Optional[str] = None,
+                            boot_vhdx: Optional[str] = None) -> None:
         """
-            Render and mount the cloud-init delivery payload for a VM.
+            Render the bootstrap payload of a VM and deliver it to the host
+            (MYT-082): the NoCloud ``cidata`` ISO is built locally, written
+            to the host and attached; a Windows ``SetupComplete.cmd`` is
+            injected into the boot VHDX.  An instance without bootstrap
+            content gets nothing attached.
 
             :param inst: The neutral CloudInstance.
             :param is_windows: Whether the guest is a Windows family.
             :param keypair_index: Map of keypair name -> CloudKeyPair.
             :param vpn_authkeys: Map of instance name -> minted auth key.
             :param aspects: The AspectsRunner.
+            :param rendered_hostname: The guest hostname (defaults to the
+                instance name).
+            :param boot_vhdx: The VM's boot VHDX path (Windows injection).
 
             :returns: ``None``.
+
+            :raises: HvValidationError when the client cannot deliver the
+                payload (validate reports this before anything is created).
         """
+        if not instance_needs_bootstrap_file(instance=inst,
+                                             is_windows=is_windows):
+            return
+        self.require_bootstrap_route(instance=inst, is_windows=is_windows)
+
         authkey = vpn_authkeys.get(inst.name, "")
-        rendered_hostname = inst.name
-        if inst.vpn_join is not None:
-            rendered_hostname = inst.vpn_join.hostname_template
+        if rendered_hostname is None or len(rendered_hostname) == 0:
+            rendered_hostname = inst.name
 
         if is_windows is True:
-            self._cloud_init.build_setupcomplete(
+            payload = self._cloud_init.build_setupcomplete(
                 instance_name=inst.name, image_family=inst.image.family,
                 vpn_join=inst.vpn_join, vpn_authkey=authkey,
                 rendered_hostname=rendered_hostname)
+            self._client.vhdx.inject_file(
+                vhdx_path=boot_vhdx, guest_path=SETUP_COMPLETE_GUEST_PATH,
+                content=payload.setup_complete.encode("utf-8"),
+                aspects=aspects)
             return
 
         ssh_keys: List[str] = []
@@ -336,28 +489,97 @@ class HvApplyStages:
             if keypair is not None:
                 ssh_keys.append(keypair.public_key_material)
 
-        self._cloud_init.build_iso(
+        payload = self._cloud_init.build_iso(
             instance_name=inst.name, image_family=inst.image.family,
             ssh_keys=ssh_keys, user_data=inst.user_data_script,
             vpn_join=inst.vpn_join, vpn_authkey=authkey,
             rendered_hostname=rendered_hostname,
             python_environments=inst.python_environments)
-
         iso_path = self._resolver._join(root=self._host_config.iso_root,
                                         leaf="{}-cidata.iso".format(
                                             inst.name))
+        self._client.host.write_file(
+            path=iso_path, content=build_iso_image(files=payload.iso_files),
+            aspects=aspects)
         self._client.adapters.add_vm_dvd_drive(name=inst.name,
                                                iso_path=iso_path,
                                                aspects=aspects)
         return
 
+    def bootstrap_route_errors(self, *, spec: Any) -> List[Dict[str, str]]:
+        """
+            List the instances whose bootstrap file the client cannot
+            deliver to the host (MYT-082, D42).
+
+            :param spec: The HypervSpec.
+
+            :returns: validate() error records (empty when deliverable).
+        """
+        out: List[Dict[str, str]] = []
+        for inst in spec.instances:
+            is_windows = self._resolver.is_windows_family(
+                family=inst.image.family)
+            if not instance_needs_bootstrap_file(instance=inst,
+                                                 is_windows=is_windows):
+                continue
+            problem = self._bootstrap_route_problem(is_windows=is_windows)
+            if problem is not None:
+                out.append({"resource": inst.name, "error": problem})
+        rtnval = out
+        return rtnval
+
+    def require_bootstrap_route(self, *, instance: Any,
+                                is_windows: bool) -> None:
+        """
+            Raise when an instance's bootstrap file cannot be delivered.
+
+            :param instance: The neutral CloudInstance.
+            :param is_windows: Whether the guest is a Windows family.
+
+            :returns: ``None``.
+
+            :raises: HvValidationError
+        """
+        problem = self._bootstrap_route_problem(is_windows=is_windows)
+        if problem is not None:
+            err_msg_lines = [problem]
+            err_msg_lines.append("INSTANCE: {}".format(instance.name))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise HvValidationError(err_msg)
+        return
+
+    def _bootstrap_route_problem(self, *, is_windows: bool) -> Optional[str]:
+        """
+            Describe why the bootstrap file cannot be delivered, if so.
+
+            :param is_windows: Whether the guest is a Windows family.
+
+            :returns: The problem text, or None when a route exists.
+        """
+        rtnval: Optional[str] = None
+        if is_windows is True:
+            if not client_can_inject_vhdx_files(client=self._client):
+                rtnval = ("Windows bootstrap (SetupComplete.cmd for the "
+                          "vpn_join) needs a VHDX file-injection primitive "
+                          "that codecraftai-interop-hyperv does not offer "
+                          "yet (upstream follow-up).")
+        elif not client_can_write_host_files(client=self._client):
+            rtnval = ("Linux bootstrap (SSH keys, vpn_join, Python "
+                      "environments or a user-data script) needs the "
+                      "cloud-init cidata ISO written to the Hyper-V host, "
+                      "and codecraftai-interop-hyperv offers no host-side "
+                      "file write yet (upstream follow-up, D11).")
+        return rtnval
+
     def _record_vpn(self, *, instance: Any,
-                    vpn_records: List[Dict[str, Any]]) -> None:
+                    vpn_records: List[Dict[str, Any]],
+                    rendered_hostname: Optional[str] = None) -> None:
         """
             Append a VPN device record when an instance carries vpn_join.
 
             :param instance: The neutral CloudInstance.
             :param vpn_records: The accumulating VPN device-record list.
+            :param rendered_hostname: The join hostname.
 
             :returns: ``None``.
         """
@@ -366,6 +588,7 @@ class HvApplyStages:
         vpn_records.append({
             "instance_name": instance.name,
             "vpn_provider": instance.vpn_join.provider,
+            "vpn_hostname": rendered_hostname,
             "vpn_device_id": None,
         })
         return

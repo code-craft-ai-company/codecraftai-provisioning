@@ -19,6 +19,7 @@ import json
 import os
 
 
+from ccai.interfaces.ivpncontrolplane import VPNDeviceRecord
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
 
 from ccai.provisioning.venues.libvirt.libvirtcloudprovisioner import (
@@ -235,6 +236,10 @@ def test_destroy_tears_down_and_cleans_vpn(venue, aspects, confirm_aspects,
     """
     client = _seeded_client()
     vpn = RecordingVpnControlPlane()
+    # MYT-595 (D42 P5): the device is found by its join hostname ('{name}'
+    # -> 'node'), never by the domain name.
+    vpn.devices = [VPNDeviceRecord(device_id="dev-node", hostname="node",
+                                   overlay_address=None)]
     provisioner = _provisioner(venue=venue, spec=basic_spec(with_vpn=True),
                                client=client, vpn_control_plane=vpn,
                                output_root=str(tmp_path))
@@ -245,7 +250,7 @@ def test_destroy_tears_down_and_cleans_vpn(venue, aspects, confirm_aspects,
     provisioner.destroy(aspects=confirm_aspects)
     assert len(client.domains.list_domains(aspects=aspects)) == 0
     assert len(client.networks.list_networks(aspects=aspects)) == 0
-    assert len(vpn.deleted_device_ids) == 1
+    assert vpn.deleted_device_ids == ["dev-node"]
     return
 
 
@@ -273,15 +278,18 @@ def test_inventory_lists_run_resources(venue, aspects, tmp_path):
                                client=client, output_root=str(tmp_path))
     provisioner.apply(aspects=aspects)
 
+    # MYT-085 (D42 P5): the network is inventoried too, and every entry
+    # carries its spec name.
     resources = provisioner.inventory(aspects=aspects)
-    assert len(resources) == 1
-    assert resources[0].kind == "instance"
-    assert resources[0].tags == {"team": "ml"}
+    assert sorted((r.kind, r.name) for r in resources) == [
+        ("instance", "node"), ("network", "vmnet")]
+    instance = [r for r in resources if r.kind == "instance"][0]
+    assert instance.tags == {"team": "ml"}
 
     snapshot = os.path.join(str(tmp_path), "provisioning", "testrun01",
                             "libvirt-inventory.json")
     assert os.path.exists(snapshot) is True
     with open(snapshot, "r", encoding="utf-8") as fh:
         document = json.load(fh)
-    assert len(document) == 1
+    assert len(document) == 2
     return

@@ -160,9 +160,18 @@ class MockDomain(MockResource):
             :param fields: Attribute key/values.
         """
         super().__init__(store=store, **fields)
-        if not hasattr(self, "records"):
-            self.records: List[Any] = []
+        self._records: List[Any] = []
         return
+
+    def records(self) -> List[Any]:
+        """
+            List this domain's records (a method, as LinodeDomain.records
+            is on the real client).
+
+            :returns: The record list.
+        """
+        rtnval = list(self._records)
+        return rtnval
 
     def record_create(self, *, record_type: str, name: str, target: str,
                       ttl_sec: int) -> "MockResource":
@@ -176,9 +185,10 @@ class MockDomain(MockResource):
 
             :returns: A MockResource record.
         """
-        record = MockResource(store=self.records, record_type=record_type,
-                              name=name, target=target, ttl_sec=ttl_sec)
-        self.records.append(record)
+        record = MockResource(store=self._records, record_type=record_type,
+                              type=record_type, name=name, target=target,
+                              ttl_sec=ttl_sec)
+        self._records.append(record)
         rtnval = record
         return rtnval
 
@@ -295,7 +305,9 @@ class _LinodeNamespace:
                         authorized_keys: List[str],
                         metadata: Dict[str, Any],
                         firewall: Optional[int],
-                        private_ip: bool) -> MockResource:
+                        private_ip: bool,
+                        interfaces: Optional[List[Dict[str, Any]]] = None
+                        ) -> MockResource:
         """
             Create a Linode instance.
 
@@ -308,6 +320,7 @@ class _LinodeNamespace:
             :param metadata: The instance metadata dict (user_data).
             :param firewall: Optional firewall id.
             :param private_ip: Whether a private IP is attached.
+            :param interfaces: Optional network interfaces (public / vpc).
 
             :returns: A MockInstance.
         """
@@ -316,7 +329,7 @@ class _LinodeNamespace:
             region=region, image=image, label=label, tags=list(tags),
             authorized_keys=list(authorized_keys),
             metadata=dict(metadata), firewall=firewall,
-            private_ip=private_ip,
+            private_ip=private_ip, interfaces=interfaces,
         )
         self._instance_store.append(resource)
         rtnval = resource

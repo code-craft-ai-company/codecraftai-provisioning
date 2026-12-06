@@ -19,11 +19,15 @@ from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
 
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 from ccai.provisioning.venues.xcpng.xencloudinitrenderer import (
     XenCloudInitRenderer
 )
+from ccai.provisioning.venues.xcpng.xendestroystages import (
+    XenDestroyStages
+)
 from ccai.provisioning.venues.xcpng.xennaming import (
-    vm_name_for, volume_name_for
+    find_run_vm, run_vdi_description, vm_name_for, volume_name_for
 )
 from ccai.provisioning.venues.xcpng.xenresolver import XenResolver
 from ccai.provisioning.venues.xcpng.xentagtranslator import (
@@ -169,15 +173,15 @@ class XenApplyStages:
             :param aspects: Behaviour control for the interop client.
         """
         live_vms = self._client.Vms.list(aspects=aspects)
-        live_by_name: Dict[str, Any] = {}
-        for vm in live_vms:
-            live_by_name[vm.name_label] = vm
 
         volumes_by_attach = self._volumes_by_attach(spec=spec)
 
         for inst in spec.instances:
             venue_name = vm_name_for(spec_name=inst.name, run_id=run_id)
-            existing = live_by_name.get(venue_name, None)
+            # Only a VM carrying this run's id is adopted or recreated.
+            existing = find_run_vm(live_vms=live_vms, spec_name=inst.name,
+                                   run_id=run_id,
+                                   translator=self._translator)
             recreated = False
             if existing is not None:
                 drift = self._vm_drift(existing=existing,
@@ -190,12 +194,11 @@ class XenApplyStages:
                 # the interop client; a drifted VM is realised
                 # UPDATE-by-recreate — clean-shutdown + destroy the stale
                 # VM, then re-clone it at the desired hardware shape.
-                shutdown_handle = self._client.Vms.clean_shutdown(
-                    vm_uuid=existing.uuid, aspects=aspects)
-                if shutdown_handle is not None:
-                    shutdown_handle.wait(aspects=aspects)
-                self._client.Vms.destroy(vm_uuid=existing.uuid,
-                                         aspects=aspects)
+                # The recreate also removes the stale VM's run disks (its
+                # cloned root VDI and the run's data VDIs), exactly as
+                # destroy does.
+                XenDestroyStages(client=self._client).teardown_run_vm(
+                    vm=existing, run_id=run_id, spec=spec, aspects=aspects)
                 recreated = True
 
             resource = self._apply_one_vm(
@@ -285,7 +288,7 @@ class XenApplyStages:
 
         xenstore_data = self._render_cloud_init(
             inst=inst, venue_name=venue_name,
-            vpn_control_plane=vpn_control_plane)
+            vpn_control_plane=vpn_control_plane, aspects=aspects)
 
         clone_spec = XenVmCloneSpec(
             name_label=venue_name,
@@ -323,22 +326,23 @@ class XenApplyStages:
         return rtnval
 
     def _render_cloud_init(self, *, inst: CloudInstance, venue_name: str,
-                           vpn_control_plane: Optional[Any]
-                           ) -> Dict[str, str]:
+                           vpn_control_plane: Optional[Any],
+                           aspects: Any = None) -> Dict[str, str]:
         """
             Render the xenstore ``vm-data/cloud-init`` key map for a VM.
 
             :param inst: The neutral :class:`CloudInstance`.
             :param venue_name: The venue-side VM name_label / hostname.
             :param vpn_control_plane: Optional ``IVPNControlPlane`` impl.
+            :param aspects: Behaviour control passed to the key mint.
 
             :returns: The xenstore key map (possibly empty).
         """
-        authkey = ""
-        if inst.vpn_join is not None and vpn_control_plane is not None:
-            minted = getattr(vpn_control_plane, "minted_authkey", "")
-            if minted is not None:
-                authkey = minted
+        # One single-use key per new VPN-joined VM (MYT-076); a vpn_join
+        # without a control plane raises ConfigurationError.
+        authkey = mint_vpn_authkey(instance=inst,
+                                   vpn_control_plane=vpn_control_plane,
+                                   aspects=aspects) or ""
 
         rtnval = self._cloud_init_renderer.render(
             spec_vm=inst, vpn_join=inst.vpn_join, authkey=authkey,
@@ -389,7 +393,7 @@ class XenApplyStages:
             vdi_spec = XenVdiSpec(
                 name_label=vdi_label, sr_uuid=sr_uuid,
                 virtual_size=volume.size_gb * 1024 * 1024 * 1024,
-                name_description="ccai run {}".format(run_id))
+                name_description=run_vdi_description(run_id=run_id))
             vdi = self._client.Vdi.create(spec=vdi_spec, aspects=aspects)
 
             vbd_spec = XenVbdSpec(vm_uuid=vm_uuid, vdi_uuid=vdi.uuid,

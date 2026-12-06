@@ -13,6 +13,7 @@ __credits__ = []
 
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudnetwork import CloudNetwork
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
@@ -188,17 +189,21 @@ class NetworkManager:
         rtnval = igw_id
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned VPC + IGW for the run.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed VPC ids.
         """
         client = self._ec2()
         deleted: List[str] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(venue_name="aws")
 
         # Detach + delete IGWs first.
         owner_only = [
@@ -220,24 +225,22 @@ class NetworkManager:
                         # Best-effort detach; the internet gateway may already be
                         # detached, and the delete below is attempted either way.
                         pass
-            try:
-                client.delete_internet_gateway(InternetGatewayId=igw_id)
-            except Exception:
-                # Best-effort teardown; a failed delete must not stop the remaining
-                # resources of the run from being torn down.
-                pass
+            local_sweep.run(
+                step="internet gateway {}".format(igw_id),
+                func=lambda igw_id=igw_id: client.delete_internet_gateway(
+                    InternetGatewayId=igw_id))
 
         vpc_resp = client.describe_vpcs(Filters=owner_only)
         for vpc in vpc_resp.get("Vpcs", []):
             vpc_id = vpc.get("VpcId", "")
-            try:
-                client.delete_vpc(VpcId=vpc_id)
+            done = local_sweep.attempt(
+                step="vpc {}".format(vpc_id),
+                func=lambda vpc_id=vpc_id: client.delete_vpc(VpcId=vpc_id))
+            if done:
                 deleted.append(vpc_id)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

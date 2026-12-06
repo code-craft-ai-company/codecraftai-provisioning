@@ -29,3 +29,10 @@ class ConfirmationRequiredError(RuntimeError):
         Raised when a destroy / DELETE-bearing apply is invoked without
         ``aspects.confirm=True``.
     """
+
+
+class NebiusOperationError(RuntimeError):
+    """
+        Raised when a Nebius long-running operation (launch, terminate, disk
+        create) ends in a state other than SUCCEEDED.
+    """

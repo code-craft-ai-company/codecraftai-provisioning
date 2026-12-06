@@ -13,6 +13,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import hashlib
 import os
 
 from typing import Any, Dict, List, Optional
@@ -123,8 +124,9 @@ class LinodeApplyStages:
             # venue-scoped label; the neutral owner tags are still recorded on
             # the ProvisionedResource for reporting.
             created = self._client.vpcs.create(
-                label="codecraftai-{}-{}".format(run_id, net.name),
+                label=self._reader.label_for(name=net.name),
                 region=net.region,
+                description=self._reader.vpc_marker(),
             )
             network_state[net.name] = created
             attributes: Dict[str, Any] = {}
@@ -138,9 +140,11 @@ class LinodeApplyStages:
                 tags=self._translator.from_linode(strings=tags),
             ))
 
+        network_names = [net.name for net in spec.networks]
         subnet_state: Dict[str, Any] = {}
         for subnet in spec.subnets:
-            existing = self._reader.find_subnet(name=subnet.name)
+            existing = self._reader.find_subnet(name=subnet.name,
+                                                network_names=network_names)
             if existing is not None:
                 subnet_state[subnet.name] = existing
                 result.skipped.append(subnet.name)
@@ -177,7 +181,7 @@ class LinodeApplyStages:
             )
             rules = self._firewall_rules(sg=sg)
             created = self._client.networking.firewall_create(
-                label="codecraftai-{}-{}".format(run_id, sg.name),
+                label=self._reader.label_for(name=sg.name),
                 rules=rules, tags=tags,
             )
             firewall_state[sg.name] = created
@@ -197,7 +201,7 @@ class LinodeApplyStages:
                 continue
             created = self._client.profile.ssh_key_upload(
                 key=kp.public_key_material,
-                label="codecraftai-{}-{}".format(run_id, kp.name),
+                label=self._reader.label_for(name=kp.name),
             )
             keypair_state[kp.name] = created
             result.created.append(ProvisionedResource(
@@ -218,7 +222,9 @@ class LinodeApplyStages:
     def apply_instances_and_volumes(self, *, spec: LinodeSpec, run_id: str,
                                     state: Dict[str, Any],
                                     result: LinodeApplyResult,
-                                    aspects: Any) -> Dict[str, Any]:
+                                    aspects: Any,
+                                    authkey_for: Optional[Dict[str, str]] = None
+                                    ) -> Dict[str, Any]:
         """
             Apply Linode instances (with metadata user-data) and volumes.
 
@@ -227,15 +233,19 @@ class LinodeApplyStages:
             :param state: The state dict from apply_network_and_firewall.
             :param result: The LinodeApplyResult accumulator.
             :param aspects: Aspects.
+            :param authkey_for: Map of instance name -> minted VPN auth key.
 
             :returns: An instance-state dict for downstream stages.
         """
+        if authkey_for is None:
+            authkey_for = {}
         defaults = self._region_config.default_tags
         firewall_state = state.get("firewalls", {})
         keypair_state = state.get("keypairs", {})
+        subnet_state = state.get("subnets", {})
 
         instance_state: Dict[str, Any] = {}
-        for inst in spec.instances:
+        for index, inst in enumerate(spec.instances):
             existing = self._reader.find_instance(name=inst.name)
             if existing is not None:
                 instance_state[inst.name] = existing
@@ -266,18 +276,14 @@ class LinodeApplyStages:
                     if key_material is not None:
                         authorized_keys.append(key_material)
 
-            vpn_device_id: Optional[str] = None
-            authkey = ""
+            authkey: Optional[str] = None
             rendered_hostname: Optional[str] = None
             if inst.vpn_join is not None:
-                if self._vpn_control_plane is not None:
-                    authkey = getattr(self._vpn_control_plane,
-                                      "minted_authkey", "") or ""
-                    vpn_device_id = getattr(self._vpn_control_plane,
-                                            "minted_device_id", None)
-                rendered_hostname = inst.vpn_join.hostname_template.format(
-                    instance_name=inst.name
-                )
+                # MYT-081: minted per instance before apply (no fallback).
+                authkey = authkey_for[inst.name]
+                # MYT-418: documented template tokens, not str.format.
+                rendered_hostname = self._user_data_renderer.render_join_hostname(
+                    instance=inst, index=index, run_id=run_id)
             # One call covers VPN join, Python environments and the raw
             # user-data script through the shared composer.
             metadata_user_data = self._user_data_renderer.render_instance(
@@ -309,15 +315,26 @@ class LinodeApplyStages:
             if metadata_user_data is not None:
                 metadata["user_data"] = metadata_user_data
 
+            # MYT-422: place the instance on its declared VPC subnet; the
+            # public interface keeps the instance's internet access.
+            interfaces: Optional[List[Dict[str, Any]]] = None
+            subnet_handle = subnet_state.get(inst.subnet, None)
+            if subnet_handle is not None:
+                interfaces = [
+                    {"purpose": "public"},
+                    {"purpose": "vpc",
+                     "subnet_id": getattr(subnet_handle, "id", None)},
+                ]
+
             # instance_create lives on the linode group (LinodeGroup), not the
             # client.
             created = self._client.linode.instance_create(
                 ltype=type_slug, region=self._region_config.region,
                 image=image_id,
-                label="codecraftai-{}-{}".format(run_id, inst.name),
+                label=self._reader.label_for(name=inst.name),
                 tags=tags, authorized_keys=authorized_keys,
                 metadata=metadata, firewall=firewall_id,
-                private_ip=False,
+                private_ip=False, interfaces=interfaces,
             )
             instance_state[inst.name] = created
 
@@ -326,8 +343,12 @@ class LinodeApplyStages:
             attributes["type"] = type_slug
             attributes["image"] = image_id
             attributes["region"] = self._region_config.region
+            # MYT-278: the user-data blob carries the VPN auth key; persist
+            # only that it was sent and a digest to detect drift.
+            attributes["has_user_data"] = metadata_user_data is not None
             if metadata_user_data is not None:
-                attributes["metadata_user_data"] = metadata_user_data
+                attributes["user_data_sha256"] = hashlib.sha256(
+                    metadata_user_data.encode("utf-8")).hexdigest()
 
             result.created.append(ProvisionedResource(
                 kind="instance", name=inst.name,
@@ -341,7 +362,8 @@ class LinodeApplyStages:
                     "instance_name": inst.name,
                     "instance_id": getattr(created, "id", ""),
                     "vpn_provider": inst.vpn_join.provider,
-                    "vpn_device_id": vpn_device_id,
+                    "vpn_hostname": rendered_hostname,
+                    "vpn_device_id": None,
                 })
 
         for vol in spec.volumes:
@@ -358,7 +380,7 @@ class LinodeApplyStages:
             if vol.attached_to is not None:
                 attach_handle = instance_state.get(vol.attached_to, None)
             created = self._client.volume_create(
-                label="codecraftai-{}-{}".format(run_id, vol.name),
+                label=self._reader.label_for(name=vol.name),
                 region=self._region_config.region, size=vol.size_gb,
                 tags=tags, linode=attach_handle,
             )
@@ -460,10 +482,17 @@ class LinodeApplyStages:
                 attributes={"cluster": cluster}, tags={},
             ))
 
+        # MYT-423: one record per declared value; a value already published
+        # under the name/type is kept.
         for record in spec.dns_records:
-            existing = self._reader.find_dns_record(zone=record.zone,
-                                                    name=record.name)
-            if existing is not None:
+            live_targets = set(
+                getattr(live, "target", None)
+                for live in self._reader.find_dns_records(
+                    zone=record.zone, name=record.name,
+                    record_type=record.record_type))
+            missing = [value for value in record.values
+                       if value not in live_targets]
+            if len(missing) == 0:
                 result.skipped.append(record.name)
                 continue
             domain = self._reader.find_domain(zone=record.zone)
@@ -473,18 +502,19 @@ class LinodeApplyStages:
                         record.zone
                     ),
                 )
-            target_value = ""
-            if record.values is not None and len(record.values) > 0:
-                target_value = record.values[0]
-            created = domain.record_create(
-                record_type=record.record_type, name=record.name,
-                target=target_value, ttl_sec=record.ttl_seconds,
-            )
+            created_ids: List[str] = []
+            for value in missing:
+                created = domain.record_create(
+                    record_type=record.record_type, name=record.name,
+                    target=value, ttl_sec=record.ttl_seconds,
+                )
+                created_ids.append(str(getattr(created, "id", "")))
             result.created.append(ProvisionedResource(
                 kind="dns", name=record.name,
-                venue_id=str(getattr(created, "id", record.name)),
+                venue_id=",".join(created_ids),
                 attributes={"zone": record.zone,
-                            "record_type": record.record_type},
+                            "record_type": record.record_type,
+                            "values": list(missing)},
                 tags={},
             ))
         return

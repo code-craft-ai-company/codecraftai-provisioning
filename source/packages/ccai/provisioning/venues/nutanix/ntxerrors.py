@@ -33,3 +33,10 @@ class ConfirmationRequiredError(RuntimeError):
         Raised when a destroy / DELETE-bearing apply is invoked without
         ``aspects.confirm=True``.
     """
+
+
+class NtxDestroyTimeoutError(RuntimeError):
+    """
+        Raised when deleted Prism VMs are still listed at the deadline, so
+        the subnets and VPCs their NICs hold cannot be removed yet.
+    """

@@ -12,16 +12,21 @@ __credits__ = []
 
 
 import ipaddress
+import os
 
-from typing import Any, Dict, List
+from types import SimpleNamespace
+
+from typing import Any, Dict, List, Optional, Tuple
 
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 from ccai.provisioning.venues.vultr.vultrclient import VultrClient
+from ccai.provisioning.venues.vultr.vultrerrors import VultrValidationError
 from ccai.provisioning.venues.vultr.vultrresolver import VultrResolver
 from ccai.provisioning.venues.vultr.vultrresources import (
-    find_named, neutral_tags_of
+    LEGACY_VPC_PATH, VPC_PATH, find_named, find_named_vpc, neutral_tags_of
 )
 from ccai.provisioning.venues.vultr.vultrtagtranslator import (
     VultrTagTranslator
@@ -53,6 +58,98 @@ def _dns_value_exists(*, records: List[Dict[str, Any]], name: str,
     return rtnval
 
 
+# New VPCs use VPC 1.0 ``/vpcs`` (D42, MYT-170), whose v4_subnet /
+# v4_subnet_mask body the venue sends.  VPCs carry no tags; the owner tags
+# ride in the description, as for firewall groups.  A run's VPC created
+# through ``/vpc2`` by an earlier release is still found and reused.
+
+
+def instance_network(*, instance: Any, spec: Any
+                     ) -> Tuple[Optional[str], Optional[str]]:
+    """
+        Resolve the CloudNetwork an instance joins through its subnet: a
+        CloudSubnet's network, or a CloudNetwork named directly.
+
+        :param instance: The CloudInstance.
+        :param spec: The VultrSpec.
+
+        :returns: ``(network name, error)``; the name is ``None`` when the
+            instance names no subnet or the subnet does not resolve (the
+            error says which).
+    """
+    subnet = getattr(instance, "subnet", None)
+    if subnet is None or len(subnet) == 0:
+        rtnval: Tuple[Optional[str], Optional[str]] = (None, None)
+        return rtnval
+    network_names = [net.name for net in spec.networks]
+    for entry in getattr(spec, "subnets", None) or []:
+        if entry.name == subnet:
+            if entry.network in network_names:
+                rtnval = (entry.network, None)
+            else:
+                rtnval = (None, "subnet {!r} names network {!r}, which the "
+                                "spec does not declare".format(
+                                    subnet, entry.network))
+            return rtnval
+    if subnet in network_names:
+        rtnval = (subnet, None)
+        return rtnval
+    rtnval = (None, "subnet {!r} names neither a CloudSubnet nor a "
+                    "CloudNetwork of the spec".format(subnet))
+    return rtnval
+
+
+def resolve_instance_region(*, instance: Any, spec: Any,
+                            default_region: Optional[str] = None
+                            ) -> Tuple[Optional[str], Optional[str]]:
+    """
+        Resolve an instance's region: its subnet's network region; without
+        a subnet the venue region, else the one region every spec network
+        shares.  There is no silent first-network fallback.
+
+        :param instance: The CloudInstance.
+        :param spec: The VultrSpec.
+        :param default_region: The venue region, when known.
+
+        :returns: ``(region, error)``.
+    """
+    network_name, error = instance_network(instance=instance, spec=spec)
+    if error is not None:
+        rtnval: Tuple[Optional[str], Optional[str]] = (None, error)
+        return rtnval
+    if network_name is not None:
+        for net in spec.networks:
+            if net.name == network_name:
+                rtnval = (net.region, None)
+                return rtnval
+    if default_region is not None and len(default_region) > 0:
+        rtnval = (default_region, None)
+        return rtnval
+    regions = sorted(set(net.region for net in spec.networks))
+    if len(regions) == 1:
+        rtnval = (regions[0], None)
+        return rtnval
+    rtnval = (None, "no subnet and no venue region; the spec networks span "
+                    "{} regions".format(len(regions)))
+    return rtnval
+
+
+def _raise_unresolved(*, resource: str, error: str) -> None:
+    """
+        Raise a VultrValidationError for an unresolvable reference.
+
+        :param resource: The resource name.
+        :param error: The resolution error.
+
+        :returns: ``None``.
+    """
+    err_msg_lines = ["Vultr cannot place a resource."]
+    err_msg_lines.append("RESOURCE: {}".format(resource))
+    err_msg_lines.append("ERROR: {}".format(error))
+    err_msg = os.linesep.join(err_msg_lines)
+    raise VultrValidationError(err_msg)
+
+
 class VultrApplyStages:
     """
         Idempotent apply stages for the Vultr venue.
@@ -63,16 +160,19 @@ class VultrApplyStages:
         so the provisioner can classify created vs. skipped resources.
     """
 
-    def __init__(self, *, client: VultrClient, resolver: VultrResolver
-                 ) -> None:
+    def __init__(self, *, client: VultrClient, resolver: VultrResolver,
+                 default_region: Optional[str] = None) -> None:
         """
             Construct a VultrApplyStages.
 
             :param client: A VultrClient.
             :param resolver: A VultrResolver.
+            :param default_region: The venue region, used for instances and
+                volumes that name no subnet.
         """
         self._client: VultrClient = client
         self._resolver: VultrResolver = resolver
+        self._default_region: Optional[str] = default_region
         self._renderer: VultrUserDataRenderer = VultrUserDataRenderer()
         return
 
@@ -100,9 +200,8 @@ class VultrApplyStages:
         keypairs: Dict[str, ProvisionedResource] = {}
 
         for net in spec.networks:
-            existing = find_named(client=self._client, path="/vpc2",
-                                  collection_key="vpcs", run_id=run_id,
-                                  name=net.name)
+            existing, endpoint = find_named_vpc(client=self._client,
+                                                run_id=run_id, name=net.name)
             if existing is None:
                 tags = VultrTagTranslator.base_resource_tags(
                     run_id=run_id, resource_name=net.name,
@@ -112,19 +211,21 @@ class VultrApplyStages:
                 v4_subnet, v4_mask = self._split_cidr(cidr=net.cidr)
                 body = {
                     "region": net.region,
-                    "description": net.name,
+                    "description": "{} [{}]".format(net.name,
+                                                    ",".join(tags)),
                     "v4_subnet": v4_subnet,
                     "v4_subnet_mask": v4_mask,
-                    "tags": tags,
                 }
-                response = self._client.post(path="/vpc2", json_body=body)
+                response = self._client.post(path=VPC_PATH, json_body=body)
                 existing = response.get("vpc", {})
-                resource = self._network_resource(entry=existing, name=net.name)
+                resource = self._network_resource(entry=existing, name=net.name,
+                                                  endpoint=VPC_PATH)
                 networks[net.name] = resource
                 created.append(resource)
             else:
                 resource = self._network_resource(entry=existing,
-                                                  name=net.name)
+                                                  name=net.name,
+                                                  endpoint=endpoint)
                 networks[net.name] = resource
                 skipped.append(net.name)
 
@@ -213,7 +314,8 @@ class VultrApplyStages:
                                    networks: Dict[str, ProvisionedResource],
                                    firewalls: Dict[str, ProvisionedResource],
                                    keypairs: Dict[str, ProvisionedResource],
-                                   authkey: str) -> Dict[str, Any]:
+                                   vpn_control_plane: Optional[Any] = None,
+                                   aspects: Any = None) -> Dict[str, Any]:
         """
             Apply Instances (with base64 user_data) and Block Storage.
 
@@ -223,7 +325,10 @@ class VultrApplyStages:
             :param networks: Network state from stage 1.
             :param firewalls: Firewall state from stage 1.
             :param keypairs: SSH key state from stage 1.
-            :param authkey: Minted VPN auth-key (when vpn_join present).
+            :param vpn_control_plane: Optional ``IVPNControlPlane``; one
+                single-use key is minted per new VPN-joined instance
+                (MYT-076).
+            :param aspects: Behaviour control passed to the key mint.
 
             :returns: A dict with ``instances`` state plus ``created`` /
                       ``skipped`` classification and ``vpn_records``.
@@ -250,19 +355,27 @@ class VultrApplyStages:
                 plan = self._resolver.size_to_plan(
                     size_hint=inst.size, accelerators=inst.accelerators,
                 )
+                authkey = mint_vpn_authkey(
+                    instance=inst, vpn_control_plane=vpn_control_plane,
+                    aspects=aspects) or ""
                 user_data = self._renderer.render_base64(
                     instance=inst, authkey=authkey,
                 )
 
+                # The VPC is the one of the instance's subnet's network;
+                # an instance without a subnet joins no VPC.
+                network_name, error = instance_network(instance=inst,
+                                                       spec=spec)
+                if error is not None:
+                    _raise_unresolved(resource=inst.name, error=error)
                 vpc_ids: List[str] = []
-                if inst.subnet is not None and inst.subnet in networks:
-                    vpc_ids.append(
-                        networks[inst.subnet].attributes.get("vpc_id", "")
-                    )
-                for net_name in networks:
-                    net_id = networks[net_name].attributes.get("vpc_id", "")
-                    if net_id not in vpc_ids and len(vpc_ids) == 0:
-                        vpc_ids.append(net_id)
+                attach_key = "attach_vpc"
+                if network_name is not None and network_name in networks:
+                    attributes = networks[network_name].attributes
+                    vpc_ids.append(attributes.get("vpc_id", ""))
+                    # A legacy VPC 2.0 network attaches through attach_vpc2.
+                    if attributes.get("vpc_endpoint") == LEGACY_VPC_PATH:
+                        attach_key = "attach_vpc2"
 
                 sshkey_ids: List[str] = []
                 if inst.keypair is not None and inst.keypair in keypairs:
@@ -278,7 +391,9 @@ class VultrApplyStages:
                         firewall_id = firewalls[sg_name].venue_id
 
                 body: Dict[str, Any] = {
-                    "region": self._instance_region(instance=inst, spec=spec),
+                    "region": self._instance_region(
+                        instance=inst, spec=spec,
+                        default_region=self._default_region),
                     "plan": plan,
                     "os_id": os_id,
                     "label": inst.name,
@@ -289,7 +404,7 @@ class VultrApplyStages:
                 if len(user_data) > 0:
                     body["user_data"] = user_data
                 if len(vpc_ids) > 0 and len(vpc_ids[0]) > 0:
-                    body["attach_vpc2"] = [v for v in vpc_ids if len(v) > 0]
+                    body[attach_key] = [v for v in vpc_ids if len(v) > 0]
                 if len(sshkey_ids) > 0:
                     body["sshkey_id"] = sshkey_ids
                 if len(firewall_id) > 0:
@@ -331,7 +446,9 @@ class VultrApplyStages:
                     resource_kind="volume", extra=dict(vol.tags),
                     defaults=default_tags,
                 )
-                region = self._block_region(volume=vol, spec=spec)
+                region = self._block_region(
+                    volume=vol, spec=spec,
+                    default_region=self._default_region)
                 tagged_label = "{}|{}".format(vol.name, ",".join(tags))
                 body = {
                     "region": region,
@@ -531,39 +648,53 @@ class VultrApplyStages:
         return rtnval
 
     @staticmethod
-    def _instance_region(*, instance: Any, spec: Any) -> str:
+    def _instance_region(*, instance: Any, spec: Any,
+                         default_region: Optional[str] = None) -> str:
         """
             Resolve the region for an instance from its subnet's network.
 
             :param instance: The CloudInstance.
             :param spec: The VultrSpec.
+            :param default_region: The venue region, when known.
 
             :returns: A region slug.
+
+            :raises: :class:`VultrValidationError` when no region resolves.
         """
-        for net in spec.networks:
-            if net.name == instance.subnet:
-                rtnval = net.region
-                return rtnval
-        if len(spec.networks) > 0:
-            rtnval = spec.networks[0].region
-            return rtnval
-        rtnval = "ewr"
+        region, error = resolve_instance_region(
+            instance=instance, spec=spec, default_region=default_region)
+        if error is not None:
+            _raise_unresolved(resource=instance.name, error=error)
+        rtnval = region
         return rtnval
 
     @staticmethod
-    def _block_region(*, volume: Any, spec: Any) -> str:
+    def _block_region(*, volume: Any, spec: Any,
+                      default_region: Optional[str] = None) -> str:
         """
-            Resolve the region for a block volume from the spec networks.
+            Resolve the region for a block volume: the region of the
+            instance it attaches to, else as for an instance without a
+            subnet.
 
             :param volume: The CloudStorageVolume.
             :param spec: The VultrSpec.
+            :param default_region: The venue region, when known.
 
             :returns: A region slug.
+
+            :raises: :class:`VultrValidationError` when no region resolves.
         """
-        if len(spec.networks) > 0:
-            rtnval = spec.networks[0].region
-            return rtnval
-        rtnval = "ewr"
+        target: Any = None
+        for inst in spec.instances:
+            if inst.name == volume.attached_to:
+                target = inst
+        if target is None:
+            target = SimpleNamespace(name=volume.name, subnet=None)
+        region, error = resolve_instance_region(
+            instance=target, spec=spec, default_region=default_region)
+        if error is not None:
+            _raise_unresolved(resource=volume.name, error=error)
+        rtnval = region
         return rtnval
 
     @staticmethod
@@ -579,19 +710,21 @@ class VultrApplyStages:
         return rtnval
 
     @staticmethod
-    def _network_resource(*, entry: Dict[str, Any], name: str
-                          ) -> ProvisionedResource:
+    def _network_resource(*, entry: Dict[str, Any], name: str,
+                          endpoint: str = VPC_PATH) -> ProvisionedResource:
         """
             Build a ProvisionedResource for a VPC entry.
 
             :param entry: The Vultr ``vpc`` API dict.
             :param name: The neutral network name.
+            :param endpoint: The VPC endpoint the entry lives on.
 
             :returns: A ProvisionedResource.
         """
         vpc_id = str(entry.get("id", ""))
         attributes = {
             "vpc_id": vpc_id,
+            "vpc_endpoint": endpoint,
             "region": entry.get("region", ""),
             "v4_subnet": entry.get("v4_subnet", ""),
             "v4_subnet_mask": entry.get("v4_subnet_mask", 0),

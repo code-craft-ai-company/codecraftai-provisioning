@@ -26,7 +26,7 @@ from ccai.provisioning.venues.digitalocean.doidempotency import (
     matches_name, belongs_to_run
 )
 from ccai.provisioning.venues.digitalocean.dotagtranslator import (
-    base_resource_tags, from_do, to_do, to_flat, RESOURCE_NAME_TAG_KEY
+    base_resource_tags, decode_wire, encode_wire, RESOURCE_NAME_TAG_KEY
 )
 
 
@@ -34,6 +34,7 @@ from ccai.provisioning.venues.digitalocean.dotagtranslator import (
 from ccai.provisioning.venues.digitalocean.dopagination import (
     collect_all_pages
 )
+from ccai.provisioning.venues.destroysweep import DestroySweep
 
 class VolumeManager:
     """
@@ -106,7 +107,7 @@ class VolumeManager:
             resource_kind=self.KIND, extra=dict(desired.tags),
             defaults=default_tags,
         )
-        do_tags = to_do(neutral_tags=neutral_tags)
+        do_tags = encode_wire(neutral_tags=neutral_tags)
 
         if existing is None:
             body: Dict[str, Any] = {
@@ -142,7 +143,8 @@ class VolumeManager:
         )
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned volume for the run.
 
@@ -151,29 +153,32 @@ class VolumeManager:
 
             :returns: List of destroyed volume ids.
         """
+        own_sweep = sweep is None
+        if sweep is None:
+            sweep = DestroySweep(venue_name="digitalocean")
         deleted: List[str] = []
         for volume in self._all_volumes():
             do_tags = volume.get("tags", [])
             if not belongs_to_run(do_tags=do_tags, run_id=run_id):
                 continue
             volume_id = volume.get("id", "")
+            # The provisioner destroys droplets first, which releases their
+            # volumes; a volume still attached elsewhere is detached here.
             for droplet_id in volume.get("droplet_ids", []) or []:
                 detach_body = {"type": "detach", "droplet_id": droplet_id}
-                try:
-                    self._client.volume_actions.post_by_id(
-                        volume_id=volume_id, body=detach_body
-                    )
-                except Exception:
-                    # Best-effort detach; the volume may already be detached, and the delete
-                    # below is attempted either way.
-                    pass
-            try:
-                self._client.volumes.delete(volume_id=volume_id)
-                deleted.append(str(volume_id))
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+                sweep.run(step="detach volume {}".format(volume_id),
+                          func=lambda body=detach_body, vol_id=volume_id:
+                          self._client.volume_actions.post_by_id(
+                              volume_id=vol_id, body=body))
+
+            def _delete(vol_id: Any = volume_id) -> None:
+                self._client.volumes.delete(volume_id=vol_id)
+                deleted.append(str(vol_id))
+                return
+
+            sweep.run(step="volume {}".format(volume_id), func=_delete)
+        if own_sweep is True:
+            sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 
@@ -190,7 +195,7 @@ class VolumeManager:
             do_tags = volume.get("tags", [])
             if not belongs_to_run(do_tags=do_tags, run_id=run_id):
                 continue
-            flat = to_flat(do_tags=do_tags)
+            flat = decode_wire(do_tags=do_tags)
             name = flat.get(RESOURCE_NAME_TAG_KEY, "")
             if len(name) == 0:
                 continue
@@ -200,7 +205,7 @@ class VolumeManager:
             entry = ProvisionedResource(
                 kind=self.KIND, name=name,
                 venue_id=str(volume.get("id", "")),
-                attributes=attributes, tags=from_do(do_tags=do_tags),
+                attributes=attributes, tags=decode_wire(do_tags=do_tags),
             )
             out.append(entry)
         rtnval = out

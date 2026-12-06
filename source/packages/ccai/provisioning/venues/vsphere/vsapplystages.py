@@ -2,7 +2,7 @@
     .. module:: vsapplystages
     :platform: Darwin, Linux, Unix, Windows
     :synopsis: VsApplyStages — staged, idempotent apply for the VSphere venue
-        (port groups -> image resolution -> VM -> disks -> guest
+        (port-group resolution -> image resolution -> VM -> disks -> guest
         customisation -> power-on).
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
@@ -13,11 +13,15 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import os
+
 from typing import Any, Dict, List, Optional
 
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
+from ccai.provisioning.venues.vsphere.vserrors import VsValidationError
 from ccai.provisioning.venues.vsphere.vsguestcustomrenderer import (
     VsGuestCustomRenderer
 )
@@ -62,58 +66,52 @@ class VsApplyStages:
                          created: List[ProvisionedResource],
                          skipped: List[str]) -> Dict[str, ProvisionedResource]:
         """
-            Create distributed port groups for each CloudSubnet.
+            Resolve each CloudSubnet to its pre-provisioned port group.
 
-            Each CloudNetwork maps to a distributed virtual switch (reused by
-            name); each CloudSubnet maps to a distributed port group carrying
-            the subnet's VLAN id.
+            The venue does not create or delete port groups (the
+            restclient-vsphere 1.3 port-group API was removed): each subnet
+            attaches to the existing port group named by
+            ``VSphereVenueConfig.subnet_port_groups`` (or named like the
+            subnet), as the XCP-ng venue does for bridges.  A resolved
+            subnet is reported as skipped.
 
             :param spec: The VSphereSpec.
             :param run_id: Run identifier.
             :param aspects: Behaviour controls.
-            :param created: Output list of newly created resources.
+            :param created: Output list of newly created resources (unused;
+                            nothing is created).
             :param skipped: Output list of skipped resource names.
 
             :returns: A mapping ``subnet_name -> ProvisionedResource``.
+
+            :raises: :class:`VsValidationError` when a subnet's port group
+                does not exist, before any VM is created.
         """
+        subnet_state: Dict[str, ProvisionedResource] = {}
+        if len(spec.subnets) == 0:
+            return subnet_state
+
         existing_networks = self._ops.list_networks(aspects=aspects)
-        existing_names = set()
+        network_by_name: Dict[str, Any] = {}
         for net in existing_networks:
             net_name = getattr(net, "name", None)
             if net_name is not None:
-                existing_names.add(net_name)
+                network_by_name[net_name] = net
 
-        subnet_state: Dict[str, ProvisionedResource] = {}
-        vlan_map = self._config.subnet_vlan_ids
-
+        missing: List[str] = []
         for subnet in spec.subnets:
-            pg_name = "{}-{}".format(run_id, subnet.name)
-            switch = subnet.network
-            vlan_id = vlan_map.get(subnet.name, 0)
-
-            if pg_name in existing_names:
-                skipped.append(subnet.name)
-                resource = ProvisionedResource(
-                    kind="subnet", name=subnet.name, venue_id=pg_name,
-                    attributes={"port_group": pg_name, "vlan_id": vlan_id,
-                                "switch": switch},
-                    tags=base_resource_tags(
-                        run_id=run_id, resource_name=subnet.name,
-                        resource_kind="subnet", extra=dict(subnet.tags),
-                        defaults=self._config.default_tags,
-                    ),
-                )
-                subnet_state[subnet.name] = resource
+            pg_name = self._config.port_group_for(subnet_name=subnet.name)
+            net = network_by_name.get(pg_name, None)
+            if net is None:
+                missing.append("{} -> {}".format(subnet.name, pg_name))
                 continue
 
-            pg = self._ops.create_port_group(
-                name=pg_name, vlan_id=vlan_id, switch=switch, aspects=aspects,
-            )
-            pg_id = pg.get("network", pg_name) if isinstance(pg, dict) else pg_name
+            pg_id = getattr(net, "network", pg_name)
+            skipped.append(subnet.name)
             resource = ProvisionedResource(
                 kind="subnet", name=subnet.name, venue_id=pg_id,
-                attributes={"port_group": pg_name, "vlan_id": vlan_id,
-                            "switch": switch},
+                attributes={"port_group": pg_name, "network_id": pg_id,
+                            "pre_provisioned": True},
                 tags=base_resource_tags(
                     run_id=run_id, resource_name=subnet.name,
                     resource_kind="subnet", extra=dict(subnet.tags),
@@ -121,14 +119,26 @@ class VsApplyStages:
                 ),
             )
             subnet_state[subnet.name] = resource
-            created.append(resource)
+
+        if len(missing) > 0:
+            err_msg_lines = ["The vSphere venue attaches subnets to "
+                             "pre-provisioned port groups; these do not "
+                             "exist."]
+            for entry in missing:
+                err_msg_lines.append("    SUBNET -> PORT GROUP: {}".format(
+                    entry))
+            err_msg_lines.append("Create the port groups in vCenter or map "
+                                 "the subnets with "
+                                 "VSphereVenueConfig.subnet_port_groups.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise VsValidationError(err_msg)
 
         return subnet_state
 
     def apply_vms(self, *, spec: Any, run_id: str, aspects: Any,
                   subnet_state: Dict[str, ProvisionedResource],
                   keypair_map: Dict[str, str],
-                  authkey: Optional[str],
+                  vpn_control_plane: Optional[Any],
                   created: List[ProvisionedResource],
                   skipped: List[str],
                   vpn_records: List[Dict[str, Any]]
@@ -143,7 +153,8 @@ class VsApplyStages:
             :param aspects: Behaviour controls.
             :param subnet_state: Mapping from apply_networking.
             :param keypair_map: Mapping ``keypair_name -> public key``.
-            :param authkey: Optional minted VPN auth-key.
+            :param vpn_control_plane: Optional ``IVPNControlPlane``; one
+                single-use key is minted per new VPN-joined VM (MYT-076).
             :param created: Output list of newly created resources.
             :param skipped: Output list of skipped resource names.
             :param vpn_records: Output list of VPN device records.
@@ -194,15 +205,21 @@ class VsApplyStages:
             if instance.keypair is not None:
                 keypair_material = keypair_map.get(instance.keypair, None)
 
+            authkey = mint_vpn_authkey(instance=instance,
+                                       vpn_control_plane=vpn_control_plane,
+                                       aspects=aspects)
             customization = self._guest_renderer.render(
                 instance=instance, keypair_material=keypair_material,
                 authkey=authkey,
             )
 
             port_group = ""
+            network_id = ""
             subnet_resource = subnet_state.get(instance.subnet, None)
             if subnet_resource is not None:
                 port_group = subnet_resource.attributes.get("port_group", "")
+                network_id = subnet_resource.attributes.get("network_id",
+                                                            port_group)
 
             if isinstance(image_ref, LibraryItemRef):
                 deploy_payload = self._ops.deploy_library_item(
@@ -229,18 +246,19 @@ class VsApplyStages:
                           "memory": {"size_mib": hardware.memory_mb},
                           "disks": [{"new_vmdk": {"capacity":
                                                   hardware.disk_gb}}],
-                          "nics": [{"network": port_group}],
+                          "nics": [{"network": network_id}],
                           "template_vm": image_ref.vm_id},
                     aspects=aspects,
                 )
                 vm_id = create_payload.get("resource_id", vm_name)
                 provisioned_via = "vm-create-spec"
 
+            # The bootstrap travels as ssh_authorized_keys +
+            # run_command_scripts (VmGuestCustomizationSpec has no
+            # pre-rendered user-data field).
             self._ops.apply_guest_customization(
                 vm_id=vm_id,
-                spec={"hostname": customization.hostname,
-                      "cloud_init_user_data":
-                      customization.cloud_init_user_data},
+                spec=customization.to_spec_fields(),
                 guest_os_family=customization.guest_os_family,
                 aspects=aspects,
             )

@@ -153,6 +153,7 @@ class NutanixCloudProvisioner(CloudProvisioner):
         self._validate_unsupported_kinds(spec=spec, errors=errors,
                                          warnings=warnings)
         self._validate_instances(spec=spec, errors=errors)
+        self._validate_security_groups(spec=spec, errors=errors)
 
         if len(errors) > 0:
             err_msg_lines = [
@@ -221,6 +222,49 @@ class NutanixCloudProvisioner(CloudProvisioner):
                               "carry an existing_id (Nutanix Files "
                               "attach-only)."),
                 })
+        return
+
+    def _validate_security_groups(self, *, spec: NutanixSpec,
+                                  errors: List[Dict[str, Any]]) -> None:
+        """
+            Append errors for security rules Flow policies cannot honour.
+
+            A rule naming a peer security group (``source_sg`` / ``dest_sg``)
+            is refused (D42 P4): it used to be widened to ``0.0.0.0/0``.  An
+            instance listing an undeclared group is refused too.
+
+            :param spec: The :class:`NutanixSpec`.
+            :param errors: The accumulating error list.
+
+            :returns: ``None``.
+        """
+        for sg in spec.security_groups:
+            for rule in sg.ingress_rules or []:
+                if getattr(rule, "source_sg", None):
+                    errors.append({
+                        "resource": sg.name,
+                        "error": ("Nutanix Flow policies cannot express a "
+                                  "source_sg peer ({}); use source_cidrs."
+                                  ).format(rule.source_sg),
+                    })
+            for rule in sg.egress_rules or []:
+                if getattr(rule, "dest_sg", None):
+                    errors.append({
+                        "resource": sg.name,
+                        "error": ("Nutanix Flow policies cannot express a "
+                                  "dest_sg peer ({}); use dest_cidrs."
+                                  ).format(rule.dest_sg),
+                    })
+
+        declared = set(sg.name for sg in spec.security_groups)
+        for instance in spec.instances:
+            for sg_name in instance.security_groups or []:
+                if sg_name not in declared:
+                    errors.append({
+                        "resource": instance.name,
+                        "error": ("Instance references unknown security "
+                                  "group: {}.").format(sg_name),
+                    })
         return
 
     def _validate_instances(self, *, spec: NutanixSpec,

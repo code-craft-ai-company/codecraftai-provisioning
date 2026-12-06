@@ -11,7 +11,11 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import os
+
 from ccai import testbase
+
+from ccai.errors.exceptions import SkipError
 
 
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
@@ -59,9 +63,11 @@ from ccai.tests.provisioning.venues.crusoe.factories import (_Aspects, create_cr
 def test_validate_happy_path(crusoe_venue, mock_client, project_config,
                              crusoe_aspects) -> None:
     """
-        A conformant CrusoeSpec validates successfully.
+        A conformant CrusoeSpec validates successfully.  It declares no
+        security group: those are rejected while restclient-crusoe has no
+        security-group API (NEW-B1, D42 P4).
     """
-    spec = basic_spec()
+    spec = basic_spec(with_security_group=False)
     prov = make_provisioner(venue=crusoe_venue, client=mock_client,
                             project_config=project_config, spec=spec)
     result = prov.validate(aspects=crusoe_aspects)
@@ -152,22 +158,26 @@ def test_validate_rejects_ib_on_non_ib_instance(crusoe_venue, mock_client,
 
 
 @testbase.attach.parameter(create_crusoe_mock_client, identifier="mock_client")
-def test_validate_accepts_ib_on_gpu_sku(crusoe_venue, mock_client,
+def test_validate_rejects_ib_on_gpu_sku(crusoe_venue, mock_client,
                                         project_config,
                                         crusoe_aspects) -> None:
     """
-        An InfiniBand interconnect on an H100_SXM accelerator (resolves to an
-        IB-eligible SKU) validates successfully.
+        An InfiniBand interconnect, even on an IB-eligible H100_SXM SKU, is
+        rejected: IB partitions need the placement-group API that
+        restclient-crusoe 1.3.0 does not offer (NEW-B1, D42 P4).  Was
+        test_validate_accepts_ib_on_gpu_sku.
     """
     accel = CloudAcceleratorSpec(kind="GPU", model="H100_SXM", count=8,
                                  interconnect="NVSWITCH", memory_gb=80)
     interconnect = CloudInterconnect(kind="INFINIBAND_NDR",
                                      bandwidth_gbps=400)
-    spec = basic_spec(accelerators=[accel], interconnect=interconnect)
+    spec = basic_spec(accelerators=[accel], interconnect=interconnect,
+                      with_security_group=False)
     prov = make_provisioner(venue=crusoe_venue, client=mock_client,
                             project_config=project_config, spec=spec)
-    result = prov.validate(aspects=crusoe_aspects)
-    assert result.ok is True
+    with testbase.raises(CrusoeValidationError) as caught:
+        prov.validate(aspects=crusoe_aspects)
+    assert "placement-group API" in str(caught.exception)
     return
 
 
@@ -230,6 +240,22 @@ def test_apply_creates_resources(crusoe_venue, mock_client, project_config,
     return
 
 
+class _MintingVpn:
+    """
+        Minimal IVPNControlPlane double minting a deterministic key.
+    """
+
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects):
+        return "ts-key-xyz"
+
+    def list_devices(self, *, aspects):
+        return []
+
+    def delete_device(self, *, device_id, aspects):
+        return
+
+
 @testbase.attach.parameter(create_crusoe_mock_client, identifier="mock_client")
 def test_apply_with_vpn_join_renders_user_data(crusoe_venue, mock_client,
                                                project_config,
@@ -239,8 +265,10 @@ def test_apply_with_vpn_join_renders_user_data(crusoe_venue, mock_client,
         the launch spec.
     """
     spec = basic_spec(with_vpn=True)
+    # MYT-081 (D42 P5): the auth key is minted through a control plane.
     prov = make_provisioner(venue=crusoe_venue, client=mock_client,
-                            project_config=project_config, spec=spec)
+                            project_config=project_config, spec=spec,
+                            vpn_control_plane=_MintingVpn())
     prov.apply(aspects=crusoe_aspects)
     launch_spec = mock_client.vms.launch_specs[0]
     assert launch_spec.user_data is not None
@@ -311,7 +339,15 @@ def test_apply_attaches_ib_partition(crusoe_venue, mock_client,
                                      project_config, crusoe_aspects) -> None:
     """
         IB-grouped GPU instances are attached to a created IB partition.
+        Skipped until restclient-crusoe offers placement groups (NEW-B1).
     """
+    err_msg_lines = ["IB partition apply wiring is kept for the upstream "
+                     "follow-up wave: restclient-crusoe 1.3.0 has no "
+                     "placement-group API, so validate rejects IB specs "
+                     "(NEW-B1, D42 P4)."]
+    err_msg = os.linesep.join(err_msg_lines)
+    raise SkipError(err_msg)
+
     accel = CloudAcceleratorSpec(kind="GPU", model="H100_SXM", count=8,
                                  interconnect="NVSWITCH", memory_gb=80)
     interconnect = CloudInterconnect(kind="INFINIBAND_NDR",
@@ -376,6 +412,14 @@ def test_destroy_calls_vpn_delete_device(crusoe_venue, mock_client,
 
     class _Cp:
         minted_authkey = "ts-key-xyz"
+
+        # MYT-081 (D42 P5): the IVPNControlPlane protocol methods.
+        def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                         aspects):
+            return self.minted_authkey
+
+        def list_devices(self, *, aspects):
+            return []
 
         def delete_device(self, *, device_id, aspects):
             deleted.append(device_id)
@@ -507,11 +551,16 @@ def test_label_round_trip_identity(tags) -> None:
 
 
 @given(node_count=st.integers(min_value=2, max_value=4), constraints={"max_examples": 20})
-def test_ib_partition_grouping(node_count) -> None:
+def test_ib_partition_grouping_is_rejected(node_count) -> None:
     """
-        Multiple IB-interconnect instances sharing a group are attached to a
-        single IB partition.
+        Multiple IB-interconnect instances sharing a placement group are
+        each rejected in validate while restclient-crusoe 1.3.0 has no
+        placement-group API (NEW-B1, D42 P4).  Was
+        test_ib_partition_grouping (single shared partition at apply); that
+        wiring returns with the upstream follow-up wave.
     """
+
+
     from ccai.provisioning.model.cloud.cloudimage import CloudImage
     from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
 
@@ -524,24 +573,23 @@ def test_ib_partition_grouping(node_count) -> None:
     image = CloudImage(family="ubuntu", version="22.04",
                        architecture="x86_64")
 
-    spec = basic_spec()
+    spec = basic_spec(with_security_group=False)
     spec.instances = []
     spec.volumes = []
     for index in range(node_count):
         spec.instances.append(CloudInstance(
             name="gpu-{}".format(index), profile_ref="gpu", image=image,
-            size="h100", subnet="sub-a", security_groups=["sg-a"],
+            size="h100", subnet="sub-a", security_groups=[],
             keypair="kp-a", accelerators=[accel],
             interconnect=interconnect,
             placement_group="train-fabric"))
 
     prov = CrusoeCloudProvisioner(venue=crusoe_venue, client=client,
                                   project_config=project_config, spec=spec)
-    prov.apply(aspects=_Aspects(runid="run-ib"))
-
-    partitions = client.placement_groups.list(project_id="proj-1")
-    assert len(partitions) == 1
-    partition_id = partitions[0].placement_group_id
-    for launch_spec in client.vms.launch_specs:
-        assert launch_spec.placement_group_id == partition_id
+    with testbase.raises(CrusoeValidationError) as caught:
+        prov.validate(aspects=_Aspects(runid="run-ib"))
+    message = str(caught.exception)
+    for index in range(node_count):
+        assert "gpu-{}".format(index) in message
+    assert len(client.placement_groups.list(project_id="proj-1")) == 0
     return

@@ -20,7 +20,12 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
 )
 from ccai.provisioning.model.cloud.provisioningplan import ProvisioningPlan
 
-from ccai.provisioning.venues.runpod.rpnaming import pod_name, volume_name
+from ccai.provisioning.venues.runpod.rpnaming import (
+    run_pod_name, run_volume_name
+)
+from ccai.provisioning.venues.runpod.rpownership import (
+    index_run_pods, index_run_volumes
+)
 from ccai.provisioning.venues.runpod.rpresolver import RpResolver
 
 
@@ -28,9 +33,9 @@ class RpPlanBuilder:
     """
         Builds a :class:`ProvisioningPlan` for a :class:`RunpodWorkloadSpec`.
 
-        Every Pod and Network Volume is keyed by its
-        ``<name>-<run-id-short>`` prefix. A resource that is absent yields
-        CREATE; a resource present with a matching GPU type and template
+        Every Pod and Network Volume is keyed by its run-scoped
+        ``<name>-<run-suffix>`` name (:mod:`rpnaming`). A resource that is
+        absent yields CREATE; a resource present with a matching GPU type and template
         yields SKIP; a resource present with a drifted GPU type yields
         UPDATE (RunPod cannot mutate a pod in place, so an UPDATE is realised
         by the apply stage as a terminate-and-recreate).
@@ -57,18 +62,20 @@ class RpPlanBuilder:
 
             :returns: A :class:`ProvisioningPlan`.
         """
-        run_short = spec.run_id_short
-
-        existing_pods = self._index_pods(client=client)
-        existing_volumes = self._index_volumes(client=client)
+        existing_pods = self._index_pods(spec=spec, client=client)
+        existing_volumes = self._index_volumes(spec=spec, client=client)
 
         actions: List[PlannedAction] = []
 
         for volume_request in spec.network_volumes:
             base = volume_request.get("name", "volume")
-            name = volume_name(volume_name_base=base, run_id_short=run_short)
+            name = run_volume_name(volume_name_base=base, run_id=spec.run_id)
             intent = PlannedActionIntent.SKIP
-            if name not in existing_volumes:
+            existing_id = volume_request.get("existing_id")
+            if existing_id is not None:
+                # An adopted volume is attached, never created.
+                name = existing_id
+            elif name not in existing_volumes:
                 intent = PlannedActionIntent.CREATE
             actions.append(PlannedAction(intent=intent,
                                          resource_kind="NetworkVolume",
@@ -76,8 +83,8 @@ class RpPlanBuilder:
 
         all_workloads = list(spec.jobs) + list(spec.services)
         for workload in all_workloads:
-            name = pod_name(workload_name=workload.name,
-                            run_id_short=run_short)
+            name = run_pod_name(workload_name=workload.name,
+                                run_id=spec.run_id)
             intent = self._pod_intent(workload=workload, name=name,
                                       existing_pods=existing_pods)
             actions.append(PlannedAction(intent=intent, resource_kind="Pod",
@@ -111,30 +118,29 @@ class RpPlanBuilder:
         rtnval = PlannedActionIntent.SKIP
         return rtnval
 
-    def _index_pods(self, *, client: Any) -> Dict[str, Any]:
+    def _index_pods(self, *, spec: Any, client: Any) -> Dict[str, Any]:
         """
-            Build a name-keyed index of the live RunPod pods.
+            Index the live RunPod pods owned by the run.
 
+            :param spec: The :class:`RunpodWorkloadSpec`.
             :param client: The RunPod interop client.
 
-            :returns: A dictionary mapping pod name to pod record.
+            :returns: A dictionary mapping run-scoped pod name to pod record.
         """
-        rtnval: Dict[str, Any] = {}
-        for pod in client.list_pods():
-            rtnval[pod.name] = pod
+        rtnval = index_run_pods(spec=spec, pods=client.list_pods())
         return rtnval
 
-    def _index_volumes(self, *, client: Any) -> Dict[str, Any]:
+    def _index_volumes(self, *, spec: Any, client: Any) -> Dict[str, Any]:
         """
-            Build a name-keyed index of the live RunPod network volumes.
+            Index the live RunPod network volumes owned by the run.
 
+            :param spec: The :class:`RunpodWorkloadSpec`.
             :param client: The RunPod interop client.
 
             :returns: A dictionary mapping volume name to volume record.
         """
-        rtnval: Dict[str, Any] = {}
-        for volume in client.list_network_volumes():
-            rtnval[volume.name] = volume
+        rtnval = index_run_volumes(spec=spec,
+                                   volumes=client.list_network_volumes())
         return rtnval
 
 

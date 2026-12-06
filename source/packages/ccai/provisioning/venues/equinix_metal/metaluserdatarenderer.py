@@ -12,12 +12,17 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Optional
+from typing import Any, Optional
+
 
 from ccai.provisioning.cloudinit.bootstraprenderer import (
     render_instance_user_data
 )
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+
 
 
 class MetalUserDataRenderer:
@@ -30,22 +35,28 @@ class MetalUserDataRenderer:
         plain ``#cloud-config`` YAML body is supplied directly.
     """
 
-    def render(self, *, instance: CloudInstance, authkey: str) -> str:
+    def render(self, *, instance: CloudInstance, authkey: str,
+               index: int = 0, run_id: Any = None) -> str:
         """
             Render the cloud-init body for the device.
 
             :param instance: The neutral CloudInstance.
             :param authkey: Minted VPN auth-key (used only when ``vpn_join``
                             is declared).
+            :param index: The instance's position in the spec (the
+                          ``{index}`` hostname token).
+            :param run_id: The run id (the ``{run_id}`` hostname token).
+
 
             :returns: A ``#cloud-config`` YAML body, or the raw user-data
                       script (or "") when no ``vpn_join`` is declared.
         """
         rendered_hostname: Optional[str] = None
         if instance.vpn_join is not None:
-            rendered_hostname = instance.vpn_join.hostname_template.replace(
-                "{instance_name}", instance.name
-            )
+            # MYT-418: the documented token context ({name},
+            # {instance_name}, {index}, {run_id}).
+            rendered_hostname = render_instance_hostname(
+                instance=instance, index=index, run_id=run_id)
 
         # The shared composer folds VPN join, Python environments and the
         # raw user_data_script into one document.

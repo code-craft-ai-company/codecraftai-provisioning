@@ -11,8 +11,14 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import os
+import re
+
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.runscope import run_scoped_token
+from ccai.provisioning.venues.aws.awserrors import AwsValidationError
 from ccai.provisioning.model.cloud.cloudobjectbucket import (
     CloudObjectBucket
 )
@@ -29,9 +35,22 @@ from ccai.provisioning.venues.aws.awstagging import (
 )
 
 
+# S3 bucket naming rules: 3..63 characters, lowercase letters, digits,
+# hyphens and dots, beginning and ending with a letter or digit, no "..".
+S3_BUCKET_NAME_MAX: int = 63
+_S3_BUCKET_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$")
+_IPV4_LIKE_RE = re.compile(r"^\d+\.\d+\.\d+\.\d+$")
+
+
 def _aws_bucket_name(*, run_id: str, name: str) -> str:
     """
         Build the run-scoped S3 bucket name (DNS-safe).
+
+        The historical ``codecraftai-<run>-<name>`` form is kept whenever it
+        fits, so buckets of existing runs are still found.  When it would
+        exceed S3's 63-character limit (a UUID run id does), the run id is
+        replaced by a short hash of it (MYT-402); such names could never
+        have been created, so no existing bucket is renamed.
 
         :param run_id: Run identifier (lowercased).
         :param name: Neutral bucket name.
@@ -41,6 +60,34 @@ def _aws_bucket_name(*, run_id: str, name: str) -> str:
     safe_run = run_id.lower().replace("_", "-")
     safe_name = name.lower().replace("_", "-")
     rtnval = "codecraftai-{}-{}".format(safe_run, safe_name)
+    if len(rtnval) > S3_BUCKET_NAME_MAX:
+        rtnval = "codecraftai-{}-{}".format(
+            run_scoped_token(run_id=run_id), safe_name)
+    return rtnval
+
+
+def bucket_name_error(*, run_id: str, name: str) -> Optional[str]:
+    """
+        Check the composed S3 bucket name against S3's naming rules.
+
+        :param run_id: Run identifier.
+        :param name: Neutral bucket name.
+
+        :returns: An error message, or None when the name is valid.
+    """
+    aws_name = _aws_bucket_name(run_id=run_id, name=name)
+    problem: Optional[str] = None
+    if len(aws_name) > S3_BUCKET_NAME_MAX:
+        problem = "longer than {} characters".format(S3_BUCKET_NAME_MAX)
+    elif _S3_BUCKET_NAME_RE.match(aws_name) is None:
+        problem = ("not DNS-safe (lowercase letters, digits, '-' and '.' "
+                   "only, starting and ending with a letter or digit)")
+    elif ".." in aws_name or _IPV4_LIKE_RE.match(aws_name) is not None:
+        problem = "not a valid S3 bucket name"
+    if problem is None:
+        rtnval: Optional[str] = None
+        return rtnval
+    rtnval = "S3 bucket name {!r} is {}.".format(aws_name, problem)
     return rtnval
 
 
@@ -143,6 +190,9 @@ class BucketManager:
                 bucket_name=aws_name
             ) or []}
 
+        if desired.versioning is True:
+            self.enable_versioning(bucket_name=aws_name)
+
         attributes: Dict[str, Any] = {}
         attributes["bucket_name"] = aws_name
         attributes["region"] = desired.region
@@ -155,22 +205,56 @@ class BucketManager:
         )
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def supports_versioning(self) -> bool:
+        """
+            Whether the S3 client can set bucket versioning.
+
+            restclient-aws 1.3.0 has no PutBucketVersioning (upstream
+            follow-up, MYT-402); validate() rejects ``versioning=True`` until
+            it does instead of silently creating an unversioned bucket.
+
+            :returns: True when ``put_bucket_versioning`` is available.
+        """
+        hook = getattr(self._s3(), "put_bucket_versioning", None)
+        rtnval = hook is not None and callable(hook)
+        return rtnval
+
+    def enable_versioning(self, *, bucket_name: str) -> None:
+        """
+            Enable versioning on a bucket (idempotent).
+
+            :param bucket_name: AWS bucket name.
+
+            :raises: AwsValidationError when the client cannot set versioning.
+        """
+        if not self.supports_versioning():
+            err_msg_lines = ["Bucket versioning was requested but the S3 "
+                             "client cannot set it (PutBucketVersioning)."]
+            err_msg_lines.append("BUCKET: {}".format(bucket_name))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise AwsValidationError(err_msg)
+        self._s3().put_bucket_versioning(
+            Bucket=bucket_name,
+            VersioningConfiguration={"Status": "Enabled"},
+        )
+        return
+
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned S3 bucket for the run.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed bucket names.
         """
         client = self._s3()
         deleted: List[str] = []
-        try:
-            response = client.list_buckets()
-        except Exception:
-            rtnval = deleted
-            return rtnval
+        local_sweep = sweep if sweep is not None else DestroySweep(venue_name="aws")
+        response = client.list_buckets()
         for entry in response.get("Buckets", []):
             bname = entry.get("Name", "")
             tags = self._bucket_tags(bucket_name=bname)
@@ -179,13 +263,17 @@ class BucketManager:
                 continue
             if flat.get(RUN_ID_TAG_KEY, None) != run_id:
                 continue
-            try:
-                client.delete_bucket(Bucket=bname)
+            # A bucket that still holds objects (or object versions) fails
+            # to delete; the failure is surfaced, never swallowed (MYT-402).
+            # Emptying it needs S3 list/delete-objects calls restclient-aws
+            # does not offer yet (upstream follow-up).
+            done = local_sweep.attempt(
+                step="bucket {}".format(bname),
+                func=lambda bname=bname: client.delete_bucket(Bucket=bname))
+            if done:
                 deleted.append(bname)
-            except Exception:
-                # Best-effort teardown sweep; a resource that fails to delete is left out
-                # of the returned list and the sweep continues with the remaining resources.
-                pass
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

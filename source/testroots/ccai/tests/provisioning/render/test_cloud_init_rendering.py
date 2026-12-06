@@ -18,6 +18,9 @@ import yaml
 
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
 from ccai.interfaces.vpnjoinspec import VPNJoinSpec
+from ccai.provisioning.cloudinit.twingateconnectorsettings import (
+    TwingateConnectorSettings
+)
 from ccai.provisioning.cloudinit.vpncloudinitrenderer import (
     render_cloud_init, render_azure_cse,
     render_vsphere_guest_customization,
@@ -79,10 +82,16 @@ class CloudInitTailscaleTests(unittest.TestCase):
 class CloudInitTwingateTests(unittest.TestCase):
 
     def test_twingate_renders_connector_install(self) -> None:
+        # Twingate connectors take their settings, not a minted key (D42,
+        # MYT-588).
+        connector = TwingateConnectorSettings(network="acme",
+                                              access_token="tg-access-abc",
+                                              refresh_token="tg-refresh-abc")
         doc = render_cloud_init(spec=_twingate_spec(),
-                                authkey="tg-token-abc",
+                                authkey=None,
                                 rendered_hostname="connector-01",
-                                image_family="ubuntu")
+                                image_family="ubuntu",
+                                twingate_connector=connector)
         runcmd = doc["runcmd"]
         joined = json.dumps(runcmd)
         self.assertIn("twingate", joined)

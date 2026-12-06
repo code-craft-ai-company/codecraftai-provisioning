@@ -183,6 +183,26 @@ class _MockVolumesGroup:
             del pool[name]
         return
 
+    def upload_volume(self, *, pool_name: str, name: str, content: bytes,
+                      aspects: Any) -> None:
+        """
+            Upload bytes into an existing volume (the ``virsh vol-upload``
+            primitive requested from codecraftai-interop-libvirt).
+
+            :param pool_name: The pool name.
+            :param name: The volume name.
+            :param content: The bytes to write.
+            :param aspects: Behaviour control (unused).
+
+            :returns: ``None``.
+        """
+        pool = self._owner.volumes_state.get(pool_name, {})
+        if name not in pool:
+            raise RuntimeError("volume {}/{} does not exist".format(
+                pool_name, name))
+        self._owner.uploaded[(pool_name, name)] = bytes(content)
+        return
+
 
 class _MockDomainsGroup:
     """
@@ -317,6 +337,7 @@ class MockLibvirtClient:
         """
         self.networks_state: Dict[str, LibvirtNetwork] = {}
         self.volumes_state: Dict[str, Dict[str, LibvirtVolume]] = {}
+        self.uploaded: Dict[Any, bytes] = {}
         self.domains_state: Dict[str, Dict[str, Any]] = {}
         self._counter = 0
         self.define_network_calls = 0
@@ -374,7 +395,25 @@ class RecordingVpnControlPlane:
         """
         self.minted_authkey = minted_authkey
         self.deleted_device_ids: List[str] = []
+        self.devices: List[Any] = []
         return
+
+    def mint_authkey(self, *, reusable: bool, ephemeral: bool,
+                     tags: List[str], ttl_seconds: int, aspects: Any) -> str:
+        """
+            Mint an auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The configured auth key.
+        """
+        return self.minted_authkey
+
+    def list_devices(self, *, aspects: Any) -> List[Any]:
+        """
+            Enumerate registered devices (IVPNControlPlane.list_devices).
+
+            :returns: The devices registered through ``devices``.
+        """
+        return list(self.devices)
 
     def delete_device(self, *, device_id: str, aspects: Any) -> None:
         """

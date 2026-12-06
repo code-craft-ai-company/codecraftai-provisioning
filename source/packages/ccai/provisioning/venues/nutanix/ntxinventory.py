@@ -23,7 +23,6 @@ from ccai.provisioning.model.cloud.provisionedresource import (
 from ccai.provisioning.venues.nutanix.ntxcategorytranslator import (
     NtxCategoryTranslator
 )
-from ccai.provisioning.venues.nutanix.ntxnaming import run_id_short
 
 
 _INVENTORY_FILENAME = "nutanix-inventory.json"
@@ -76,18 +75,13 @@ class NtxInventory:
 
             :returns: A list of :class:`ProvisionedResource` records.
         """
-        suffix = "-" + run_id_short(run_id=run_id)
-
         out: List[ProvisionedResource] = []
 
+        # Ownership is the run-id Category only: a bare name suffix is
+        # shared by every run whose id starts the same way.
         for vm in self._client.vms.list(aspects=aspects):
             embedded_run_id = self._category_translator.run_id_of(vm=vm)
-
-            if embedded_run_id is not None and len(embedded_run_id) > 0:
-                owned = embedded_run_id == run_id
-            else:
-                owned = vm.name.endswith(suffix)
-            if not owned:
+            if embedded_run_id != run_id:
                 continue
 
             tags = self._category_translator.read(vm=vm)

@@ -27,6 +27,9 @@ from ccai.provisioning.venues.nebius.nebiuslabeltranslator import (
     NebiusLabelTranslator
 )
 
+from ccai.tests.provisioning.venues._vpncontrolplanedouble import (
+    RecordingVPNControlPlane
+)
 from ccai.tests.provisioning.venues.nebius._mockclient import MockNebiusClient
 from ccai.tests.provisioning.venues.nebius._specfactory import basic_spec, gpu_cluster_spec
 
@@ -59,8 +62,11 @@ def test_apply_idempotent(repeat, with_vpn):
     client = MockNebiusClient()
     spec = basic_spec(with_vpn=with_vpn)
     aspects = ProvisioningAspects(runid="propidem")
-    provisioner = NebiusCloudProvisioner(venue=_venue(), client=client,
-                                         spec=spec)
+    # A vpn_join needs a control plane to mint its auth key (no empty-key
+    # placeholder since MYT-076).
+    provisioner = NebiusCloudProvisioner(
+        venue=_venue(), client=client, spec=spec,
+        vpn_control_plane=RecordingVPNControlPlane())
 
     provisioner.apply(aspects=aspects)
     baseline = (len(client.state.vms), len(client.state.vpcs),
@@ -90,8 +96,11 @@ def test_destroy_is_inverse_of_apply(with_vpn):
     spec = basic_spec(with_vpn=with_vpn)
     aspects = ProvisioningAspects(runid="propinv")
     confirm = ProvisioningAspects(runid="propinv", confirm=True)
-    provisioner = NebiusCloudProvisioner(venue=_venue(), client=client,
-                                         spec=spec)
+    # A vpn_join needs a control plane to mint its auth key (no empty-key
+    # placeholder since MYT-076).
+    provisioner = NebiusCloudProvisioner(
+        venue=_venue(), client=client, spec=spec,
+        vpn_control_plane=RecordingVPNControlPlane())
 
     provisioner.apply(aspects=aspects)
     provisioner.destroy(aspects=confirm)

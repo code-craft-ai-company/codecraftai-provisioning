@@ -12,16 +12,17 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-import os
-
 from typing import Any, Dict, List, Optional
 
-from ccai.errors.exceptions import ConfigurationError
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
 from ccai.provisioning.venues.lambdalabs.llnaming import instance_name_for
+from ccai.provisioning.venues.lambdalabs.llownership import (
+    match_run_records
+)
 from ccai.provisioning.venues.lambdalabs.llresolver import LlResolver
 from ccai.provisioning.venues.lambdalabs.llsidecartag import LlSidecarTag
 from ccai.provisioning.venues.lambdalabs.lluserdatarenderer import (
@@ -140,16 +141,18 @@ class LlApplyStages:
             :returns: ``None``.
         """
         live_instances = self._client.list_instances(aspects=aspects)
-        live_by_name: Dict[str, Any] = {}
-        for instance in live_instances:
-            live_by_name[instance.name] = instance
+        live_by_spec_name: Dict[str, Any] = {}
+        for match in match_run_records(
+                spec=spec, run_id=run_id, records=live_instances,
+                recorded_ids=set(sidecar.all_instance_ids())):
+            live_by_spec_name.setdefault(match.spec_name, match.record)
 
         fs_names = self._filesystem_names(spec=spec, aspects=aspects)
 
         for inst in spec.instances:
             venue_name = instance_name_for(spec_name=inst.name,
                                            run_id=run_id)
-            existing = live_by_name.get(venue_name, None)
+            existing = live_by_spec_name.get(inst.name, None)
             if existing is not None:
                 result.skipped.append(inst.name)
                 continue
@@ -233,36 +236,15 @@ class LlApplyStages:
             :param inst: The neutral :class:`CloudInstance`.
             :param venue_name: The venue-side instance name (hostname).
             :param vpn_control_plane: Optional ``IVPNControlPlane`` impl.
-            :param aspects: Behaviour control (unused here, retained for
-                interface uniformity).
+            :param aspects: Behaviour control passed to the key mint.
 
             :returns: The ``user_data`` string, or ``None``.
         """
-        # `aspects` retained for interface uniformity with the other
-        # stage helpers; the renderer itself is pure.
-        authkey = ""
-        if inst.vpn_join is not None and vpn_control_plane is not None:
-            vpn_join = inst.vpn_join
-            mint = getattr(vpn_control_plane, "mint_authkey", None)
-            if mint is not None:
-                # Real IVPNControlPlane contract:
-                # mint_authkey(*, reusable, ephemeral, tags, ttl_seconds, aspects).
-                advertise_tags = list(getattr(vpn_join, "advertise_tags", []))
-                authkey = mint(
-                    reusable=False,
-                    ephemeral=getattr(vpn_join, "ephemeral", True),
-                    tags=advertise_tags, ttl_seconds=3600, aspects=aspects)
-            else:
-                # Legacy test double that exposes a pre-minted key attribute.
-                authkey = getattr(vpn_control_plane, "minted_authkey", None)
-
-            if authkey is None or len(authkey) == 0:
-                err_msg_lines = [
-                    "Failed to mint a VPN auth key for a vpn_join instance."
-                ]
-                err_msg_lines.append("INSTANCE: {}".format(inst.name))
-                err_msg = os.linesep.join(err_msg_lines)
-                raise ConfigurationError(err_msg)
+        # One single-use key per new VPN-joined instance (MYT-076); a
+        # vpn_join without a control plane raises ConfigurationError.
+        authkey = mint_vpn_authkey(instance=inst,
+                                   vpn_control_plane=vpn_control_plane,
+                                   aspects=aspects) or ""
 
         rtnval = self._user_data_renderer.render(
             instance=inst, authkey=authkey, rendered_hostname=venue_name

@@ -12,7 +12,7 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List, Optional
+from typing import Any, List, Optional
 
 from ccai.provisioning.model.cloud.plannedaction import PlannedAction
 from ccai.provisioning.model.cloud.plannedactionintent import (
@@ -24,7 +24,12 @@ from ccai.provisioning.venues.nutanix.nutanixspec import NutanixSpec
 from ccai.provisioning.venues.nutanix.nutanixvenueconfig import (
     NutanixVenueConfig
 )
-from ccai.provisioning.venues.nutanix.ntxnaming import resource_name_for
+from ccai.provisioning.venues.nutanix.ntxcategorytranslator import (
+    NtxCategoryTranslator
+)
+from ccai.provisioning.venues.nutanix.ntxnaming import (
+    find_run_vm, resource_name_for
+)
 from ccai.provisioning.venues.nutanix.ntxresolver import NtxResolver
 
 
@@ -224,14 +229,12 @@ class NtxPlanBuilder:
             :returns: ``None``.
         """
         live = self._client.vms.list(aspects=aspects)
-        live_by_name: Dict[str, Any] = {}
-        for vm in live:
-            live_by_name[vm.name] = vm
+        category_translator = NtxCategoryTranslator(client=self._client)
 
         for instance in spec.instances:
-            venue_name = resource_name_for(spec_name=instance.name,
-                                           run_id=run_id)
-            existing = live_by_name.get(venue_name, None)
+            existing = find_run_vm(live_vms=live, spec_name=instance.name,
+                                   run_id=run_id,
+                                   category_translator=category_translator)
 
             if existing is None:
                 actions.append(PlannedAction(

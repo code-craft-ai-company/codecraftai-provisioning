@@ -561,6 +561,16 @@ class RecordingVpnControlPlane:
         self.deleted_device_ids: List[str] = []
         return
 
+    def mint_authkey(self, *, reusable, ephemeral, tags, ttl_seconds,
+                     aspects=None):
+        """
+            Hand out the fixed test auth key (IVPNControlPlane.mint_authkey).
+
+            :returns: The auth key.
+        """
+        rtnval = self.minted_authkey
+        return rtnval
+
     def delete_device(self, *, device_id: str, aspects: Any) -> None:
         """
             Record a device-id de-registration.

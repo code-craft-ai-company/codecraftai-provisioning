@@ -48,6 +48,9 @@ from ccai.provisioning.venues.azure.azurespec import AzureSpec
 
 from ccai.tests.provisioning.venues.azure._fakeazure import FakeAzureWorld
 from ccai.tests.provisioning.venues.azure._specfactory import basic_spec, ib_instance
+from ccai.tests.provisioning.venues._vpncontrolplanedouble import (
+    RecordingVPNControlPlane
+)
 
 
 def _provisioner(*, venue, credential, region_config, session_factory,
@@ -185,7 +188,9 @@ def test_apply_with_vpn_join_injects_custom_data(venue, credential,
     spec = basic_spec(with_vpn=True)
     provisioner = _provisioner(venue=venue, credential=credential,
                                region_config=region_config,
-                               session_factory=session_factory, spec=spec)
+                               session_factory=session_factory, spec=spec,
+                               # MYT-076 (D42 P5, MYT-081 test doubles).
+                               vpn_control_plane=RecordingVPNControlPlane())
     provisioner.apply(aspects=aspects)
 
     vm = world.vms["rg-testrun01/inst-a"]
@@ -208,7 +213,9 @@ def test_apply_vpn_join_records_device(venue, credential, region_config,
     spec = basic_spec(with_vpn=True)
     provisioner = _provisioner(venue=venue, credential=credential,
                                region_config=region_config,
-                               session_factory=session_factory, spec=spec)
+                               session_factory=session_factory, spec=spec,
+                               # MYT-076 (D42 P5, MYT-081 test doubles).
+                               vpn_control_plane=RecordingVPNControlPlane())
     provisioner.apply(aspects=aspects)
     records = provisioner.last_vpn_records
     assert len(records) == 1
@@ -243,7 +250,9 @@ def test_apply_windows_vpn_join_installs_extension(venue, credential,
     spec = basic_spec(with_vpn=True, image=_WINDOWS_IMAGE)
     provisioner = _provisioner(venue=venue, credential=credential,
                                region_config=region_config,
-                               session_factory=session_factory, spec=spec)
+                               session_factory=session_factory, spec=spec,
+                               # MYT-076 (D42 P5, MYT-081 test doubles).
+                               vpn_control_plane=RecordingVPNControlPlane())
     provisioner.apply(aspects=aspects)
 
     assert "rg-testrun01/inst-a/inst-a-vpncse" in world.vm_extensions
@@ -262,7 +271,9 @@ def test_apply_windows_vpn_join_extension_failure_propagates(
     spec = basic_spec(with_vpn=True, image=_WINDOWS_IMAGE)
     provisioner = _provisioner(venue=venue, credential=credential,
                                region_config=region_config,
-                               session_factory=session_factory, spec=spec)
+                               session_factory=session_factory, spec=spec,
+                               # MYT-076 (D42 P5, MYT-081 test doubles).
+                               vpn_control_plane=RecordingVPNControlPlane())
     compute = session_factory.compute_client()
     compute.virtual_machine_extensions = _RefusingExtensionsOps()
 
@@ -338,27 +349,6 @@ def test_destroy_reverses_apply(venue, credential, region_config,
     return
 
 
-class _RecordingVPN:
-    """
-        Minimal mock IVPNControlPlane recording delete_device calls.
-    """
-
-    def __init__(self) -> None:
-        """
-            Construct.
-        """
-        self.deleted_ids: list = []
-        self.minted_authkey: str = "tskey-test"
-        return
-
-    def delete_device(self, *, device_id: str, aspects) -> None:
-        """
-            Record the deletion.
-        """
-        self.deleted_ids.append(device_id)
-        return
-
-
 @testbase.attach.parameter(create_azure_session_factory, identifier="session_factory")
 @testbase.attach.parameter(create_azure_world, identifier="world")
 def test_destroy_calls_vpn_delete_device(venue, credential, region_config,
@@ -369,7 +359,7 @@ def test_destroy_calls_vpn_delete_device(venue, credential, region_config,
         invokes the control plane delete_device.
     """
     spec = basic_spec(with_vpn=True)
-    vpn = _RecordingVPN()
+    vpn = RecordingVPNControlPlane()
     provisioner = _provisioner(venue=venue, credential=credential,
                                region_config=region_config,
                                session_factory=session_factory, spec=spec,

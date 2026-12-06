@@ -12,9 +12,13 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import json
 import os
 
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict, FrozenSet, List, Optional
+
+
 
 from ccai.provisioning.venuedrivers import require_venue_driver
 
@@ -45,7 +49,7 @@ from ccai.provisioning.venues.hyperv.hvcloudinitrenderer import (
 from ccai.provisioning.venues.hyperv.hvdestroystages import (
     HvDestroyStages
 )
-from ccai.errors.exceptions import ConfigurationError
+
 from ccai.provisioning.venues.hyperv.hverrors import (
     ConfirmationRequiredError, HvValidationError
 )
@@ -57,6 +61,18 @@ from ccai.provisioning.venues.hyperv.hvnotestranslator import (
 from ccai.provisioning.venues.hyperv.hvplanbuilder import HvPlanBuilder
 from ccai.provisioning.venues.hyperv.hvresolver import HvResolver
 from ccai.provisioning.venues.hyperv.hypervspec import HypervSpec
+from ccai.provisioning.state.atomicwrite import write_tmp_then_rename
+from ccai.provisioning.venues.runscope import require_runid
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
+
+
+#: File (inside the run's state-store directory) recording the switches and
+#: data VHDX disks a run created (MYT-420, D42).
+OWNERSHIP_FILE_NAME = "hyperv-ownership.json"
+
 
 
 # Shared-FS kinds the Hyper-V venue does not realise.  VENUE_NATIVE means
@@ -96,7 +112,8 @@ class HypervCloudProvisioner(CloudProvisioner):
     def __init__(self, *, venue: CloudVenue, client: HypervClient,
                  host_config: HvHostConfig,
                  spec: Optional[HypervSpec] = None,
-                 vpn_control_plane: Optional[Any] = None) -> None:
+                 vpn_control_plane: Optional[Any] = None,
+                 state_store: Optional[Any] = None) -> None:
         """
             Construct a HypervCloudProvisioner.
 
@@ -108,12 +125,20 @@ class HypervCloudProvisioner(CloudProvisioner):
             :param vpn_control_plane: Optional ``IVPNControlPlane`` impl used
                 by destroy to de-register VPN devices and by apply to mint
                 auth keys.
+            :param state_store: Optional ProvisioningStateStore.  Hyper-V
+                switches and VHDX disks carry no ownership marker, so the
+                ones a run creates are recorded in the run's state-store
+                directory and read back by destroy / inventory from any
+                process (MYT-420, D42).  Without a store the record lives
+                only in this provisioner.
         """
         super().__init__(venue=venue, spec=spec)
 
         self._client: HypervClient = client
         self._host_config: HvHostConfig = host_config
         self._vpn_control_plane: Optional[Any] = vpn_control_plane
+        self._state_store: Optional[Any] = state_store
+
 
         self._resolver: HvResolver = HvResolver(
             image_root=host_config.image_root)
@@ -207,6 +232,27 @@ class HypervCloudProvisioner(CloudProvisioner):
 
         for inst in spec.instances:
             self._validate_instance(instance=inst, errors=errors)
+
+        # MYT-082 (D42): the cidata ISO / SetupComplete.cmd must reach the
+        # host; without a client route the bootstrap cannot be delivered.
+        errors.extend(self._apply_stages.bootstrap_route_errors(spec=spec))
+
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances, venue_name="hyperv"))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name="hyperv"))
+
+        # A vpn_join needs a control plane to mint its auth key (MYT-081).
+        if self._vpn_control_plane is None:
+            for inst in spec.instances:
+                if inst.vpn_join is not None:
+                    errors.append({
+                        "resource": inst.name,
+                        "error": ("vpn_join declared but no VPN control "
+                                  "plane is configured to mint its auth "
+                                  "key."),
+                    })
+
 
         if len(errors) > 0:
             err_msg_lines = ["HypervCloudProvisioner.validate found errors."]
@@ -340,11 +386,29 @@ class HypervCloudProvisioner(CloudProvisioner):
                 err_msg = os.linesep.join(err_msg_lines)
                 raise ConfirmationRequiredError(err_msg)
 
+        # MYT-082: refuse before anything is created when a bootstrap file
+        # cannot be delivered (validate reports the same records).
+        route_errors = self._apply_stages.bootstrap_route_errors(spec=spec)
+        if len(route_errors) > 0:
+            err_msg_lines = ["HypervCloudProvisioner.apply cannot deliver "
+                             "the bootstrap payload."]
+            for entry in route_errors:
+                err_msg_lines.append("    {}: {}".format(entry["resource"],
+                                                         entry["error"]))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise HvValidationError(err_msg)
+
+        # MYT-417 (D42 P2): a same-named VM this run does not own is never
+        # adopted; refuse before anything is created.
+        self._apply_stages.require_owned_vms(spec=spec, run_id=run_id,
+                                             aspects=runner)
+
         created: List[ProvisionedResource] = []
         updated: List[ProvisionedResource] = []
         skipped: List[str] = []
         vpn_records: List[Dict[str, Any]] = []
         vpn_authkeys = self._mint_authkeys(spec=spec, aspects=aspects)
+
 
         switch_state = self._apply_stages.apply_switches(
             spec=spec, run_id=run_id, created=created, skipped=skipped,
@@ -359,15 +423,19 @@ class HypervCloudProvisioner(CloudProvisioner):
 
         # Record what this run actually created (switches and data disks that
         # did not already exist) so destroy removes only those and never a
-        # shared/pre-existing switch or disk.
-        self._last_created_networks = [
-            resource.name for resource in created
-            if resource.kind == "network"
-        ]
-        self._last_created_volumes = [
-            resource.name for resource in created
-            if resource.kind == "volume"
-        ]
+        # shared/pre-existing switch or disk.  A later apply of the same run
+        # skips them, so the record accumulates (MYT-420) and is persisted
+        # in the run's state-store directory for a destroy from another
+        # process.
+        for resource in created:
+            if resource.kind == "network":
+                if resource.name not in self._last_created_networks:
+                    self._last_created_networks.append(resource.name)
+            elif resource.kind == "volume":
+                if resource.name not in self._last_created_volumes:
+                    self._last_created_volumes.append(resource.name)
+        self._save_ownership(run_id=run_id)
+
 
         rtnval = ProvisioningResult(created=created, updated=updated,
                                     skipped=skipped, errors=[])
@@ -387,17 +455,36 @@ class HypervCloudProvisioner(CloudProvisioner):
         """
         run_id = self._run_id(aspects=aspects)
         runner = self._runner_aspects(aspects=aspects)
+        networks, volumes = self._owned_networks_and_volumes(run_id=run_id)
         self._destroy_stages.destroy(
             spec=self._spec, run_id=run_id,
             vpn_records=self._last_vpn_records,
             vpn_control_plane=self._vpn_control_plane, aspects=runner,
-            created_networks=self._last_created_networks,
-            created_volumes=self._last_created_volumes)
+            created_networks=networks, created_volumes=volumes)
+        # The sweep raised if anything failed; forget the record only after
+        # a clean teardown.
+        self._last_created_networks = []
+        self._last_created_volumes = []
+        self._save_ownership(run_id=run_id, clear=True)
         return
 
     # ------------------------------------------------------------------
     # Lifecycle: inventory
     # ------------------------------------------------------------------
+
+    @classmethod
+    def inventory_kinds(cls) -> Optional[FrozenSet[str]]:
+        """
+            The resource kinds ``inventory()`` enumerates (MYT-165).
+
+            Hyper-V switches and VHDX disks carry no ownership marker, so
+            inventory lists the run's VMs only; the engine's VERIFY does not
+            look for the networks / volumes apply reports.
+
+            :returns: ``frozenset({"instance"})``.
+        """
+        rtnval: Optional[FrozenSet[str]] = frozenset({"instance"})
+        return rtnval
 
     def inventory(self, *, aspects: Any = None) -> List[ProvisionedResource]:
         """
@@ -463,46 +550,82 @@ class HypervCloudProvisioner(CloudProvisioner):
     def _mint_authkeys(self, *, spec: Any,
                        aspects: Any) -> Dict[str, str]:
         """
-            Mint VPN auth keys for every VPN-joined instance.
+            Mint VPN auth keys for every VPN-joined instance (MYT-081).
 
             :param spec: The HypervSpec.
             :param aspects: ProvisioningAspects.
 
             :returns: A map of instance name -> minted auth key.
+
+            :raises: see :func:`mint_vpn_authkeys` (no placeholder fallback).
         """
-        rtnval: Dict[str, str] = {}
-        if self._vpn_control_plane is None:
-            return rtnval
-
-        for inst in spec.instances:
-            if inst.vpn_join is None:
-                continue
-
-            vpn_join = inst.vpn_join
-            mint = getattr(self._vpn_control_plane, "mint_authkey", None)
-            if mint is not None:
-                # Real IVPNControlPlane contract:
-                # mint_authkey(*, reusable, ephemeral, tags, ttl_seconds, aspects).
-                advertise_tags = list(getattr(vpn_join, "advertise_tags", []))
-                authkey = mint(
-                    reusable=False,
-                    ephemeral=getattr(vpn_join, "ephemeral", True),
-                    tags=advertise_tags, ttl_seconds=3600, aspects=aspects)
-            else:
-                # Legacy test double that exposes a pre-minted key attribute.
-                authkey = getattr(self._vpn_control_plane,
-                                  "minted_authkey", None)
-
-            if authkey is None or len(authkey) == 0:
-                err_msg_lines = [
-                    "Failed to mint a VPN auth key for a vpn_join instance."
-                ]
-                err_msg_lines.append("INSTANCE: {}".format(inst.name))
-                err_msg = os.linesep.join(err_msg_lines)
-                raise ConfigurationError(err_msg)
-
-            rtnval[inst.name] = authkey
+        rtnval = mint_vpn_authkeys(instances=spec.instances,
+                                   vpn_control_plane=self._vpn_control_plane,
+                                   aspects=aspects)
         return rtnval
+
+    def _ownership_path(self, *, run_id: str) -> Optional[Path]:
+        """
+            Return the ownership-record path in the run's state-store
+            directory, or None when no state store is configured.
+
+            :param run_id: The provisioning run identifier.
+
+            :returns: The record Path or None.
+        """
+        if self._state_store is None:
+            rtnval: Optional[Path] = None
+            return rtnval
+        rtnval = Path(self._state_store.run_dir(runid=run_id)) \
+            / OWNERSHIP_FILE_NAME
+        return rtnval
+
+    def _owned_networks_and_volumes(self, *, run_id: str) -> Any:
+        """
+            Merge the in-memory ownership record with the persisted one.
+
+            :param run_id: The provisioning run identifier.
+
+            :returns: A (network names, volume names) tuple of lists.
+        """
+        networks = list(self._last_created_networks)
+        volumes = list(self._last_created_volumes)
+        path = self._ownership_path(run_id=run_id)
+        if path is not None and path.exists():
+            with open(str(path), "r", encoding="utf-8") as fh:
+                document = json.load(fh)
+            for name in document.get("networks", []):
+                if name not in networks:
+                    networks.append(name)
+            for name in document.get("volumes", []):
+                if name not in volumes:
+                    volumes.append(name)
+        rtnval = (networks, volumes)
+        return rtnval
+
+    def _save_ownership(self, *, run_id: str, clear: bool = False) -> None:
+        """
+            Persist the switches / data disks this run owns (MYT-420).
+
+            :param run_id: The provisioning run identifier.
+            :param clear: Write an empty record (after a clean destroy).
+
+            :returns: ``None``.
+        """
+        path = self._ownership_path(run_id=run_id)
+        if path is None:
+            return
+        networks: List[str] = []
+        volumes: List[str] = []
+        if clear is not True:
+            networks, volumes = self._owned_networks_and_volumes(
+                run_id=run_id)
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        document = {"run_id": run_id, "networks": sorted(networks),
+                    "volumes": sorted(volumes)}
+        write_tmp_then_rename(path=path,
+                              content=json.dumps(document, indent=2))
+        return
 
     def _runner_aspects(self, *, aspects: Any) -> Any:
         """
@@ -522,16 +645,13 @@ class HypervCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (D42 P6: required).
 
             :param aspects: ProvisioningAspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects.runid is unset.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "hyperv-{}".format(self._venue.name)
+        rtnval = require_runid(aspects=aspects, venue_name=self._venue.name)
         return rtnval

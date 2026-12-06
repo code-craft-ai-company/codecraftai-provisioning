@@ -20,7 +20,7 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
 )
 from ccai.provisioning.model.cloud.provisioningplan import ProvisioningPlan
 
-from ccai.provisioning.venues.xcpng.xennaming import vm_name_for
+from ccai.provisioning.venues.xcpng.xennaming import find_run_vm
 from ccai.provisioning.venues.xcpng.xenresolver import XenResolver
 from ccai.provisioning.venues.xcpng.xentagtranslator import (
     XenTagTranslator
@@ -108,13 +108,11 @@ class XenPlanBuilder:
             :param aspects: Behaviour control for the interop client.
         """
         live_vms = self._client.Vms.list(aspects=aspects)
-        live_by_name: Dict[str, Any] = {}
-        for vm in live_vms:
-            live_by_name[vm.name_label] = vm
 
         for inst in spec.instances:
-            venue_name = vm_name_for(spec_name=inst.name, run_id=run_id)
-            existing = live_by_name.get(venue_name, None)
+            existing = find_run_vm(live_vms=live_vms, spec_name=inst.name,
+                                   run_id=run_id,
+                                   translator=self._translator)
 
             if existing is None:
                 actions.append(PlannedAction(

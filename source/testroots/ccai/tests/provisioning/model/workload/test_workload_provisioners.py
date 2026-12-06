@@ -39,6 +39,9 @@ from ccai.provisioning.model.workload.kubernetesworkloadprovisioner import (
 from ccai.provisioning.model.workload.slurmworkloadprovisioner import (
     SlurmWorkloadProvisioner
 )
+from ccai.interop.kubernetes.exceptions.kuberneteserrors import (
+    KubernetesResourceNotFoundError
+)
 from ccai.provisioning.model.workload.rayworkloadprovisioner import (
     RayWorkloadProvisioner
 )
@@ -61,6 +64,30 @@ class _RecordInfo:
         self.name = name
         self.labels = labels if labels is not None else {}
         return
+
+
+class _FakeNotFound(KubernetesResourceNotFoundError, KeyError):
+    """
+        What the real interop primitives raise for a 404
+        (``KubernetesResourceNotFoundError``, MYT-073); also a ``KeyError``
+        so the dict-style assertions below keep reading naturally.
+    """
+
+    def __init__(self, key: str) -> None:
+        KubernetesResourceNotFoundError.__init__(
+            self, "{} not found".format(key), status_code=404,
+            detail="NotFound")
+        return
+
+
+def _lookup(store: Dict[str, "_RecordInfo"], key: str) -> "_RecordInfo":
+    """
+        Read a record or raise the interop "not found" error.
+    """
+    if key not in store:
+        raise _FakeNotFound(key)
+    rtnval = store[key]
+    return rtnval
 
 
 class _FakePrimitive:
@@ -86,7 +113,7 @@ class _FakePrimitive:
 
     def get(self, *, name: str, namespace: str = "default",
             aspects: Any = None) -> _RecordInfo:
-        rtnval = self._store[self._key(name=name)]
+        rtnval = _lookup(self._store, self._key(name=name))
         return rtnval
 
     def delete(self, *, name: str, namespace: str = "default",
@@ -122,7 +149,7 @@ class _FakeNamespacePrimitive(_FakePrimitive):
         return record
 
     def get(self, *, name: str, aspects: Any = None) -> _RecordInfo:
-        rtnval = self._store[self._key(name=name)]
+        rtnval = _lookup(self._store, self._key(name=name))
         return rtnval
 
     def delete(self, *, name: str, aspects: Any = None) -> None:
@@ -538,10 +565,13 @@ class KubernetesWorkloadProvisionerLifecycleTests(unittest.TestCase):
     def test_destroy_removes_the_namespace_apply_created(self) -> None:
         """
             destroy deletes the namespace that apply created so that
-            destroy inverts apply (PC-H2 regression).
+            destroy inverts apply (PC-H2 regression).  The namespace is a
+            run-created one: ``default`` is never deleted (D42, MYT-397).
         """
         kube = FakeKubernetesClient()
-        provisioner = _k8s_provisioner(kube=kube)
+        spec = WorkloadSpec(run_id="run-0001", namespace="ml-run-0001",
+                            jobs=[_job()], services=[_service()])
+        provisioner = _k8s_provisioner(kube=kube, spec=spec)
         provisioner.apply()
         # apply created the namespace.
         self.assertIsNotNone(kube.namespaces.get(

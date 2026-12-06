@@ -16,7 +16,8 @@ import ipaddress
 import json
 import os
 
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, FrozenSet, List, Optional
+
 
 from ccai.restclient.crusoe.crusoeclient import CrusoeClient
 from ccai.restclient.crusoe.specs.crusoediskspec import CrusoeDiskSpec
@@ -26,6 +27,9 @@ from ccai.restclient.crusoe.specs.crusoesecuritygroupspec import (
 from ccai.restclient.crusoe.specs.crusoesubnetspec import CrusoeSubnetSpec
 from ccai.restclient.crusoe.specs.crusoevmlaunchspec import CrusoeVmLaunchSpec
 from ccai.restclient.crusoe.specs.crusoevpcspec import CrusoeVpcSpec
+
+from ccai.interfaces.itaskhandle import TaskState
+
 
 from ccai.provisioning.model.cloud.cloudacceleratorcatalog import (
     CloudAcceleratorCatalog, default_accelerator_catalog
@@ -67,9 +71,31 @@ from ccai.provisioning.venues.crusoe.crusoespec import CrusoeSpec
 from ccai.provisioning.venues.crusoe.crusoeuserdatarenderer import (
     CrusoeUserDataRenderer
 )
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+from ccai.provisioning.venues.destroysweep import DestroySweep
+from ccai.provisioning.venues.runscope import (
+    raise_foreign_resource_conflict, require_runid, run_scoped_name,
+    run_scoped_token
+)
+from ccai.provisioning.venues.venuevalidation import (
+    preemption_policy_errors, vpn_join_errors
+)
+from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
+from ccai.provisioning.venues.vpncleanup import (
+    delete_vpn_device, deregister_devices_by_hostname
+)
+
 
 
 _RUN_ID_LABEL = "codecraftai-run-id"
+
+# Crusoe SSH keys carry no labels: a run's keys are registered under a
+# run-scoped name '<name>-<token>' (MYT-408, D42 P2) so destroy deletes only
+# the keys this run registered.
+_SSH_KEY_NAME_MAX = 64
+
 
 # Filesystem kinds the Crusoe venue does not realise.  VENUE_NATIVE is
 # supported attach-only (existing_id required).
@@ -152,6 +178,38 @@ class CrusoeCloudProvisioner(CloudProvisioner):
 
         errors: List[Dict[str, Any]] = []
 
+        # NEW-B1 (D42 P4): restclient-crusoe 1.3.0 offers no security-group
+        # or placement-group (IB partition) API (NotImplementedError), so a
+        # spec needing them is refused here instead of failing mid-apply.
+        for sg in spec.security_groups:
+            errors.append({
+                "resource": sg.name,
+                "error": ("Crusoe security groups are not available in the "
+                          "installed restclient-crusoe (no security-group "
+                          "API); CloudSecurityGroup is unsupported until "
+                          "the client offers it."),
+            })
+        for instance in spec.instances:
+            if len(instance.security_groups or []) > 0:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("Instance names security groups {}; Crusoe "
+                              "security groups are not available in the "
+                              "installed restclient-crusoe.").format(
+                                  list(instance.security_groups)),
+                })
+            if self._resolver.interconnect_is_infiniband(
+                    interconnect=instance.interconnect) is True \
+                    or instance.placement_group is not None:
+                errors.append({
+                    "resource": instance.name,
+                    "error": ("InfiniBand partitions / placement groups are "
+                              "not available in the installed "
+                              "restclient-crusoe (no placement-group API); "
+                              "remove the IB interconnect and "
+                              "placement_group."),
+                })
+
         # Crusoe has no native object storage and no load balancer surface.
         for bucket in spec.buckets:
             errors.append({
@@ -217,6 +275,23 @@ class CrusoeCloudProvisioner(CloudProvisioner):
                     "error": "Subnet/Network CIDR parse error: {}.".format(
                         xcpt),
                 })
+
+        errors.extend(preemption_policy_errors(
+            provisioner=self, instances=spec.instances,
+            venue_name=self.VENUE_NAME))
+        errors.extend(vpn_join_errors(instances=spec.instances,
+                                      venue_name=self.VENUE_NAME))
+
+        # A vpn_join needs a control plane to mint its auth key (MYT-081).
+        if self._vpn_control_plane is None:
+            for instance in spec.instances:
+                if instance.vpn_join is not None:
+                    errors.append({
+                        "resource": instance.name,
+                        "error": ("vpn_join declared but no VPN control "
+                                  "plane is configured to mint its auth "
+                                  "key."),
+                    })
 
         if len(errors) > 0:
             err_msg_lines = ["CrusoeCloudProvisioner.validate found errors."]
@@ -309,6 +384,7 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             return rtnval
 
         project_id = self._project_config.project_id
+        run_id = self._run_id(aspects=aspects)
         existing_vpcs = self._index_by_name(
             self._client.vpcs.list(project_id=project_id))
 
@@ -328,7 +404,8 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             existing = None
             if parent is not None:
                 subnets = self._index_by_name(
-                    self._client.subnets.list(vpc_id=parent.vpc_id))
+                    self._client.subnets.list(vpc_id=parent.vpc_id,
+                                              project_id=project_id))
                 existing = subnets.get(subnet.name, None)
             self._append_create_or_skip(actions=actions, kind="subnet",
                                         name=subnet.name, existing=existing)
@@ -346,9 +423,10 @@ class CrusoeCloudProvisioner(CloudProvisioner):
         existing_keys = self._index_by_name(
             self._client.ssh_keys.list(project_id=project_id))
         for kp in spec.keypairs:
+            key_name = self._key_name_for(name=kp.name, run_id=run_id)
             self._append_create_or_skip(actions=actions, kind="keypair",
                                         name=kp.name,
-                                        existing=existing_keys.get(kp.name,
+                                        existing=existing_keys.get(key_name,
                                                                    None))
 
         existing_vms = self._index_by_name(
@@ -442,6 +520,8 @@ class CrusoeCloudProvisioner(CloudProvisioner):
         run_labels = {_RUN_ID_LABEL: run_id}
 
         # --- networking ---
+        # MYT-408 (D42 P2): a same-named resource that does not carry this
+        # run's id label is never adopted; apply raises.
         existing_vpcs = self._index_by_name(
             self._client.vpcs.list(project_id=project_id))
         vpc_state: Dict[str, Any] = {}
@@ -449,6 +529,8 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             existed = net.name in existing_vpcs
             if existed:
                 record = existing_vpcs[net.name]
+                self._require_owned(record=record, kind="network",
+                                    name=net.name, run_id=run_id)
                 skipped.append(net.name)
             else:
                 vpc_spec = CrusoeVpcSpec(name=net.name, cidr=net.cidr,
@@ -465,19 +547,26 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             parent = vpc_state.get(subnet.network, None)
             if parent is None:
                 continue
+            # restclient-crusoe 1.3.0 subnet calls are project-scoped
+            # (NEW-B1).
             existing_subnets = self._index_by_name(
-                self._client.subnets.list(vpc_id=parent.vpc_id))
+                self._client.subnets.list(vpc_id=parent.vpc_id,
+                                          project_id=project_id))
             existed = subnet.name in existing_subnets
             if existed:
                 record = existing_subnets[subnet.name]
+                self._require_owned(record=record, kind="subnet",
+                                    name=subnet.name, run_id=run_id)
                 skipped.append(subnet.name)
             else:
                 subnet_spec = CrusoeSubnetSpec(
                     name=subnet.name, cidr=subnet.cidr,
                     vpc_id=parent.vpc_id, vpc_cidr=parent.cidr,
                     location=self._location_for_zone(zone=subnet.zone),
-                    labels=self._labels_for(subnet.tags, run_labels))
-                record = self._client.subnets.create(spec=subnet_spec)
+                    labels=self._labels_for(subnet.tags, run_labels),
+                    project_id=project_id)
+                record = self._client.subnets.create(spec=subnet_spec,
+                                                     project_id=project_id)
                 created.append(self._provisioned(kind="subnet",
                                name=subnet.name, venue_id=record.subnet_id))
             subnet_state[subnet.name] = record
@@ -508,13 +597,14 @@ class CrusoeCloudProvisioner(CloudProvisioner):
         existing_keys = self._index_by_name(
             self._client.ssh_keys.list(project_id=project_id))
         for kp in spec.keypairs:
-            existed = kp.name in existing_keys
+            key_name = self._key_name_for(name=kp.name, run_id=run_id)
+            existed = key_name in existing_keys
             if existed:
-                record = existing_keys[kp.name]
+                record = existing_keys[key_name]
                 skipped.append(kp.name)
             else:
                 record = self._client.ssh_keys.register(
-                    project_id=project_id, name=kp.name,
+                    project_id=project_id, name=key_name,
                     public_key=kp.public_key_material)
                 created.append(self._provisioned(kind="keypair",
                                name=kp.name, venue_id=record.ssh_key_id))
@@ -534,14 +624,21 @@ class CrusoeCloudProvisioner(CloudProvisioner):
                     ib_partition_ids[group_key] = partition_id
 
         # --- instances + disks ---
+        # MYT-081: keys come from IVPNControlPlane.mint_authkey; no
+        # placeholder / pre-minted attribute.
+        authkey_for = mint_vpn_authkeys(
+            instances=spec.instances,
+            vpn_control_plane=self._vpn_control_plane, aspects=aspects)
         existing_vms = self._index_by_name(
             self._client.vms.list(project_id=project_id))
         instance_state: Dict[str, Any] = {}
-        for inst in spec.instances:
+        for index, inst in enumerate(spec.instances):
             existed = inst.name in existing_vms
             recreated = False
             if existed:
                 record = existing_vms[inst.name]
+                self._require_owned(record=record, kind="instance",
+                                    name=inst.name, run_id=run_id)
                 resolved_type = self._resolver.size_to_instance_type(
                     size_hint=inst.size, accelerators=inst.accelerators,
                     interconnect=inst.interconnect)
@@ -570,15 +667,19 @@ class CrusoeCloudProvisioner(CloudProvisioner):
                     err_msg = os.linesep.join(err_msg_lines)
                     raise ConfirmationRequiredError(err_msg)
 
-                self._client.vms.terminate(project_id=project_id,
-                                           vm_id=record.vm_id)
+                handle = self._client.vms.terminate(project_id=project_id,
+                                                    vm_id=record.vm_id)
+                self._wait_for(handle=handle,
+                               what="terminate of {}".format(inst.name),
+                               aspects=aspects)
                 recreated = True
 
             record = self._launch_instance(
                 inst=inst, project_id=project_id, run_labels=run_labels,
                 subnet_state=subnet_state, sg_state=sg_state,
                 key_state=key_state, ib_partition_ids=ib_partition_ids,
-                aspects=aspects)
+                aspects=aspects, run_id=run_id, index=index,
+                authkey=authkey_for.get(inst.name, None))
             instance_state[inst.name] = record
             provisioned = self._provisioned(kind="instance", name=inst.name,
                                             venue_id=record.vm_id)
@@ -592,32 +693,59 @@ class CrusoeCloudProvisioner(CloudProvisioner):
                     "instance_name": inst.name,
                     "instance_id": record.vm_id,
                     "vpn_provider": inst.vpn_join.provider,
+                    "vpn_hostname": render_instance_hostname(
+                        instance=inst, index=index, run_id=run_id),
                     "vpn_device_id": None,
                 })
 
+        live_vm_ids = set(vm.vm_id for vm in
+                          self._client.vms.list(project_id=project_id))
         existing_disks = self._index_by_name(
             self._client.disks.list(project_id=project_id))
         for vol in spec.volumes:
             existed = vol.name in existing_disks
             if existed:
-                skipped.append(vol.name)
                 disk_record = existing_disks[vol.name]
+                self._require_owned(record=disk_record, kind="volume",
+                                    name=vol.name, run_id=run_id)
+                skipped.append(vol.name)
             else:
                 disk_spec = CrusoeDiskSpec(
                     name=vol.name, size_gib=vol.size_gb,
                     location=self._project_config.location,
                     labels=self._labels_for(vol.tags, run_labels))
-                disk_record, _ = self._client.disks.create(
+                disk_record, handle = self._client.disks.create(
                     project_id=project_id, spec=disk_spec)
+                self._wait_for(handle=handle,
+                               what="create of disk {}".format(vol.name),
+                               aspects=aspects)
                 created.append(self._provisioned(kind="volume",
                                name=vol.name, venue_id=disk_record.disk_id))
 
-            if vol.attached_to is not None and not existed:
-                target = instance_state.get(vol.attached_to, None)
-                if target is not None:
-                    self._client.disks.attach(project_id=project_id,
-                                              disk_id=disk_record.disk_id,
-                                              instance_id=target.vm_id)
+            if vol.attached_to is None:
+                continue
+            target = instance_state.get(vol.attached_to, None)
+            if target is None:
+                continue
+            # MYT-409: the attachment follows the disk's live state, so a
+            # disk left on a recreated instance's predecessor is moved to
+            # the new instance.
+            attached_to = getattr(disk_record, "attached_to", None)
+            if attached_to == target.vm_id:
+                continue
+            if attached_to is not None and attached_to in live_vm_ids:
+                handle = self._client.disks.detach(
+                    project_id=project_id, disk_id=disk_record.disk_id,
+                    instance_id=attached_to)
+                self._wait_for(handle=handle,
+                               what="detach of disk {}".format(vol.name),
+                               aspects=aspects)
+            handle = self._client.disks.attach(project_id=project_id,
+                                               disk_id=disk_record.disk_id,
+                                               instance_id=target.vm_id)
+            self._wait_for(handle=handle,
+                           what="attach of disk {}".format(vol.name),
+                           aspects=aspects)
 
         self._last_vpn_records = vpn_records
 
@@ -631,9 +759,11 @@ class CrusoeCloudProvisioner(CloudProvisioner):
                          sg_state: Dict[str, Any],
                          key_state: Dict[str, Any],
                          ib_partition_ids: Dict[str, str],
-                         aspects: Any) -> Any:
+                         aspects: Any, run_id: str = "", index: int = 0,
+                         authkey: Optional[str] = None) -> Any:
         """
-            Launch a single instance, folding in IB placement and user-data.
+            Launch a single instance, folding in IB placement and user-data,
+            and wait for the launch operation.
 
             :param inst: The neutral CloudInstance.
             :param project_id: The Crusoe project identifier.
@@ -643,6 +773,9 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             :param key_state: Map of keypair name -> Crusoe SSH key record.
             :param ib_partition_ids: Map of IB group key -> partition id.
             :param aspects: ProvisioningAspects.
+            :param run_id: The provisioning run identifier.
+            :param index: The instance's position in the spec.
+            :param authkey: The minted VPN auth key (vpn_join only).
 
             :returns: The launched :class:`CrusoeVm` record.
         """
@@ -684,8 +817,8 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             family=inst.image.family, version=inst.image.version,
             arch=inst.image.architecture)
 
-        authkey = self._minted_authkey(instance=inst)
-        user_data = self._userdata.render(instance=inst, authkey=authkey)
+        user_data = self._userdata.render(instance=inst, authkey=authkey,
+                                          index=index, run_id=run_id)
 
         launch_spec = CrusoeVmLaunchSpec(
             name=inst.name, instance_type=instance_type,
@@ -698,8 +831,10 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             user_data=user_data,
             labels=self._labels_for(inst.tags, run_labels))
 
-        record, _ = self._client.vms.launch(project_id=project_id,
-                                             spec=launch_spec)
+        record, handle = self._client.vms.launch(project_id=project_id,
+                                                  spec=launch_spec)
+        self._wait_for(handle=handle, what="launch of {}".format(inst.name),
+                       aspects=aspects)
         rtnval = record
         return rtnval
 
@@ -711,73 +846,144 @@ class CrusoeCloudProvisioner(CloudProvisioner):
         """
             Destroy every owned resource in reverse apply order.
 
+            Instances are terminated first and their operations awaited
+            (MYT-160), then VPN devices are de-registered, then disks, the
+            run's SSH keys, subnets and VPCs.  Every step runs; failures are
+            collected and raised together after the sweep (D42 P3).
+            restclient-crusoe 1.3.0 has no security-group or placement-group
+            resource (NEW-B1), so neither is listed here.
+
+            :param aspects: ProvisioningAspects.
+
+            :returns: ``None``.
+
+            :raises: ProvisioningDestroyError when any step failed.
+        """
+        run_id = self._run_id(aspects=aspects)
+        project_id = self._project_config.project_id
+        sweep = DestroySweep(venue_name=self.VENUE_NAME)
+
+        # 1. Instances: terminate and wait, so their disks are released.
+        for vm in self._client.vms.list(project_id=project_id):
+            if not self._owned(labels=vm.labels, run_id=run_id):
+                continue
+
+            def _terminate(vm_id: str = vm.vm_id,
+                           name: str = vm.name) -> None:
+                handle = self._client.vms.terminate(project_id=project_id,
+                                                    vm_id=vm_id)
+                self._wait_for(handle=handle,
+                               what="terminate of {}".format(name),
+                               aspects=aspects)
+                return
+
+            sweep.run(step="instance {}".format(vm.name), func=_terminate)
+
+        # 2. VPN devices (MYT-595): found by the join hostname recomputed
+        # from the spec, plus any device id recorded in this process.
+        self._deregister_vpn(run_id=run_id, sweep=sweep, aspects=aspects)
+
+        # 3. Disks.
+        for disk in self._client.disks.list(project_id=project_id):
+            if self._owned(labels=disk.labels, run_id=run_id):
+                sweep.run(step="disk {}".format(disk.name),
+                          func=lambda disk_id=disk.disk_id:
+                          self._client.disks.delete(project_id=project_id,
+                                                    disk_id=disk_id))
+
+        # 4. SSH keys: only the keys this run registered (MYT-408).
+        key_names = self._run_key_names(run_id=run_id)
+        for key in self._client.ssh_keys.list(project_id=project_id):
+            if self._is_run_key(name=key.name, run_id=run_id,
+                                key_names=key_names):
+                sweep.run(step="ssh key {}".format(key.name),
+                          func=lambda key_id=key.ssh_key_id:
+                          self._client.ssh_keys.delete(
+                              project_id=project_id, ssh_key_id=key_id))
+
+        # 5. Subnets + 6. VPCs.
+        for vpc in self._client.vpcs.list(project_id=project_id):
+            if not self._owned(labels=vpc.labels, run_id=run_id):
+                continue
+            subnets = sweep.run(
+                step="list subnets of {}".format(vpc.name),
+                func=lambda vpc_id=vpc.vpc_id: self._client.subnets.list(
+                    vpc_id=vpc_id, project_id=project_id))
+            for subnet in (subnets or []):
+                sweep.run(step="subnet {}".format(subnet.name),
+                          func=lambda vpc_id=vpc.vpc_id,
+                          subnet_id=subnet.subnet_id:
+                          self._client.subnets.delete(
+                              vpc_id=vpc_id, subnet_id=subnet_id,
+                              project_id=project_id))
+            sweep.run(step="vpc {}".format(vpc.name),
+                      func=lambda vpc_id=vpc.vpc_id:
+                      self._client.vpcs.delete(project_id=project_id,
+                                               vpc_id=vpc_id))
+
+        sweep.raise_if_failed()
+        return
+
+    def _deregister_vpn(self, *, run_id: str, sweep: DestroySweep,
+                        aspects: Any) -> None:
+        """
+            De-register the run's VPN devices by rendered join hostname and
+            by any device id recorded in this process.
+
+            :param run_id: The provisioning run identifier.
+            :param sweep: The DestroySweep collecting failures.
             :param aspects: ProvisioningAspects.
 
             :returns: ``None``.
         """
-        run_id = self._run_id(aspects=aspects)
-        project_id = self._project_config.project_id
-
-        # 1. Disks.
-        for disk in self._client.disks.list(project_id=project_id):
-            if self._owned(labels=disk.labels, run_id=run_id):
-                self._client.disks.delete(project_id=project_id,
-                                          disk_id=disk.disk_id)
-
-        # 2. Instances — terminate then de-register VPN devices.
-        terminated_vms: List[Any] = []
-        for vm in self._client.vms.list(project_id=project_id):
-            if self._owned(labels=vm.labels, run_id=run_id):
-                self._client.vms.terminate(project_id=project_id,
-                                           vm_id=vm.vm_id)
-                terminated_vms.append(vm)
-
-        if self._vpn_control_plane is not None:
-            for record in self._last_vpn_records:
-                device_id = record.get("vpn_device_id", None)
-                if device_id is None or len(str(device_id)) == 0:
-                    continue
-                self._vpn_control_plane.delete_device(device_id=device_id,
-                                                      aspects=aspects)
-
-        # 3. IB partitions.
-        for partition in self._client.placement_groups.list(
-                project_id=project_id):
-            if self._owned(labels=partition.labels, run_id=run_id):
-                self._client.placement_groups.delete(
-                    project_id=project_id,
-                    placement_group_id=partition.placement_group_id)
-
-        # 4. SSH keys.
+        if self._vpn_control_plane is None:
+            return
+        hostnames: List[str] = []
         if self._spec is not None:
-            for kp in self._spec.keypairs:
-                for key in self._client.ssh_keys.list(project_id=project_id):
-                    if key.name == kp.name:
-                        self._client.ssh_keys.delete(
-                            project_id=project_id, ssh_key_id=key.ssh_key_id)
-
-        # 5. Security groups + 6. Subnets + 7. VPCs.
-        for vpc in self._client.vpcs.list(project_id=project_id):
-            if not self._owned(labels=vpc.labels, run_id=run_id):
+            for index, inst in enumerate(self._spec.instances):
+                if inst.vpn_join is not None:
+                    hostnames.append(render_instance_hostname(
+                        instance=inst, index=index, run_id=run_id))
+        deleted = sweep.run(
+            step="vpn devices",
+            func=lambda: deregister_devices_by_hostname(
+                vpn_control_plane=self._vpn_control_plane,
+                hostnames=hostnames, aspects=aspects))
+        done = set(str(dev) for dev in (deleted or []))
+        for record in self._last_vpn_records:
+            device_id = record.get("vpn_device_id", None)
+            if device_id is None or len(str(device_id)) == 0:
                 continue
-            for sg in self._client.security_groups.list(vpc_id=vpc.vpc_id):
-                self._client.security_groups.delete(
-                    vpc_id=vpc.vpc_id,
-                    security_group_id=sg.security_group_id)
-            for subnet in self._client.subnets.list(vpc_id=vpc.vpc_id):
-                self._client.subnets.delete(vpc_id=vpc.vpc_id,
-                                            subnet_id=subnet.subnet_id)
-            self._client.vpcs.delete(project_id=project_id,
-                                     vpc_id=vpc.vpc_id)
+            if str(device_id) in done:
+                continue
+            done.add(str(device_id))
+            # Best-effort per device (logged); never stops the sweep.
+            delete_vpn_device(vpn_control_plane=self._vpn_control_plane,
+                              device_id=device_id, aspects=aspects)
         return
 
     # ------------------------------------------------------------------
     # Lifecycle: inventory
     # ------------------------------------------------------------------
 
+    @classmethod
+    def inventory_kinds(cls) -> Optional[FrozenSet[str]]:
+        """
+            The resource kinds ``inventory()`` enumerates (MYT-165).
+
+            restclient-crusoe 1.3.0 cannot list security groups (NEW-B1),
+            so the engine's VERIFY does not look for them.
+
+            :returns: The enumerable kinds.
+        """
+        rtnval: Optional[FrozenSet[str]] = frozenset({
+            "network", "subnet", "keypair", "instance", "volume"})
+        return rtnval
+
     def inventory(self, *, aspects: Any) -> List[ProvisionedResource]:
         """
-            Enumerate run-id-labelled resources for the run.
+            Enumerate run-id-labelled resources (and the run's SSH keys,
+            under their spec names) for the run.
 
             :param aspects: ProvisioningAspects.
 
@@ -791,9 +997,19 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             if self._owned(labels=vpc.labels, run_id=run_id):
                 out.append(self._provisioned(kind="network", name=vpc.name,
                            venue_id=vpc.vpc_id))
-                for subnet in self._client.subnets.list(vpc_id=vpc.vpc_id):
+                for subnet in self._client.subnets.list(
+                        vpc_id=vpc.vpc_id, project_id=project_id):
                     out.append(self._provisioned(kind="subnet",
                                name=subnet.name, venue_id=subnet.subnet_id))
+
+        key_names = self._run_key_names(run_id=run_id)
+        spec_name_of = {value: key for key, value in key_names.items()}
+        for key in self._client.ssh_keys.list(project_id=project_id):
+            if self._is_run_key(name=key.name, run_id=run_id,
+                                key_names=key_names):
+                out.append(self._provisioned(
+                    kind="keypair", name=spec_name_of.get(key.name, key.name),
+                    venue_id=key.ssh_key_id))
 
         for vm in self._client.vms.list(project_id=project_id):
             if self._owned(labels=vm.labels, run_id=run_id):
@@ -804,13 +1020,6 @@ class CrusoeCloudProvisioner(CloudProvisioner):
             if self._owned(labels=disk.labels, run_id=run_id):
                 out.append(self._provisioned(kind="volume", name=disk.name,
                            venue_id=disk.disk_id))
-
-        for partition in self._client.placement_groups.list(
-                project_id=project_id):
-            if self._owned(labels=partition.labels, run_id=run_id):
-                out.append(self._provisioned(
-                    kind="placement_group", name=partition.name,
-                    venue_id=partition.placement_group_id))
 
         rtnval = out
         return rtnval
@@ -881,18 +1090,112 @@ class CrusoeCloudProvisioner(CloudProvisioner):
         rtnval = [dict(entry) for entry in self._last_vpn_records]
         return rtnval
 
-    def _minted_authkey(self, *, instance: Any) -> Optional[str]:
+    def _key_name_for(self, *, name: str, run_id: str) -> str:
         """
-            Resolve a minted VPN auth key for an instance, if available.
+            Return the run-scoped Crusoe SSH key name for a spec keypair.
 
-            :param instance: The neutral CloudInstance.
+            :param name: The spec keypair name.
+            :param run_id: The provisioning run identifier.
 
-            :returns: The auth key string, or ``None``.
+            :returns: ``'<name>-<run token>'`` (name truncated to fit).
         """
-        rtnval: Optional[str] = None
-        if instance.vpn_join is not None and self._vpn_control_plane is not None:
-            rtnval = getattr(self._vpn_control_plane, "minted_authkey", None)
+        rtnval = run_scoped_name(base=name, run_id=run_id,
+                                 max_length=_SSH_KEY_NAME_MAX)
         return rtnval
+
+    def _run_key_names(self, *, run_id: str) -> Dict[str, str]:
+        """
+            Map each spec keypair name to its run-scoped key name.
+
+            :param run_id: The provisioning run identifier.
+
+            :returns: A spec name -> Crusoe key name dict (empty without a
+                spec).
+        """
+        rtnval: Dict[str, str] = {}
+        if self._spec is not None:
+            for kp in self._spec.keypairs:
+                rtnval[kp.name] = self._key_name_for(name=kp.name,
+                                                     run_id=run_id)
+        return rtnval
+
+    def _is_run_key(self, *, name: str, run_id: str,
+                    key_names: Dict[str, str]) -> bool:
+        """
+            Report whether a Crusoe SSH key was registered by this run.
+
+            :param name: The Crusoe key name.
+            :param run_id: The provisioning run identifier.
+            :param key_names: The spec name -> run-scoped name map.
+
+            :returns: True for a run-scoped key name of this run.
+        """
+        if len(key_names) > 0:
+            rtnval = name in key_names.values()
+            return rtnval
+        suffix = "-{}".format(run_scoped_token(run_id=run_id))
+        rtnval = name.endswith(suffix)
+        return rtnval
+
+    def _require_owned(self, *, record: Any, kind: str, name: str,
+                       run_id: str) -> None:
+        """
+            Raise when a same-named live resource is not this run's
+            (MYT-408, D42 P2).
+
+            :param record: The live Crusoe record (with ``labels``).
+            :param kind: The neutral resource kind.
+            :param name: The resource name.
+            :param run_id: The provisioning run identifier.
+
+            :returns: ``None``.
+
+            :raises: ProvisioningOwnershipError
+        """
+        labels = getattr(record, "labels", None)
+        if self._owned(labels=labels, run_id=run_id):
+            return
+        marker = None
+        if labels is not None:
+            marker = labels.get(_RUN_ID_LABEL, None)
+        raise_foreign_resource_conflict(kind=kind, name=name, marker=marker,
+                                        run_id=run_id,
+                                        venue_name=self.VENUE_NAME)
+        return
+
+    def _wait_for(self, *, handle: Any, what: str, aspects: Any) -> None:
+        """
+            Wait for a Crusoe operation handle (MYT-160 / MYT-409).
+
+            The poll interval and budget come from the caller's restclient
+            aspects (``aspects.runner_aspects``) or the client's defaults
+            (D31); a failed or cancelled operation raises.
+
+            :param handle: A CrusoeTaskHandle, or None (synchronous call).
+            :param what: A description for the error message.
+            :param aspects: ProvisioningAspects.
+
+            :returns: ``None``.
+
+            :raises: RuntimeError when the operation did not succeed;
+                TimeoutError from the handle when the budget elapses.
+        """
+        if handle is None:
+            return
+        client_aspects = self._aspect_attr(aspects=aspects,
+                                           name="runner_aspects",
+                                           default=None)
+        result = handle.wait(aspects=client_aspects)
+        state = getattr(result, "state", TaskState.SUCCEEDED)
+        if state != TaskState.SUCCEEDED:
+            err_msg_lines = ["A Crusoe operation did not succeed."]
+            err_msg_lines.append("OPERATION: {}".format(what))
+            err_msg_lines.append("STATE: {}".format(state))
+            err_msg_lines.append("ERROR: {}".format(
+                getattr(result, "error", None)))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise RuntimeError(err_msg)
+        return
 
     def _labels_for(self, tags: Optional[Dict[str, str]],
                     run_labels: Dict[str, str]) -> Dict[str, str]:
@@ -1006,16 +1309,13 @@ class CrusoeCloudProvisioner(CloudProvisioner):
 
     def _run_id(self, *, aspects: Any) -> str:
         """
-            Resolve the run identifier from aspects or fall back to venue.
+            Resolve the run identifier from aspects (D42 P6: required).
 
             :param aspects: ProvisioningAspects.
 
             :returns: A non-empty run id string.
+
+            :raises: SchemaSemanticError when aspects.runid is unset.
         """
-        candidate = self._aspect_attr(aspects=aspects, name="runid",
-                                      default=None)
-        if candidate is not None and len(candidate) > 0:
-            rtnval = candidate
-            return rtnval
-        rtnval = "crusoe-{}".format(self._venue.name)
+        rtnval = require_runid(aspects=aspects, venue_name=self._venue.name)
         return rtnval

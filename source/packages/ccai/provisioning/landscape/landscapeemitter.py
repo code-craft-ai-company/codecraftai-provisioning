@@ -16,6 +16,9 @@ import logging
 from typing import Any, Dict, List, Optional
 
 from ccai.provisioning.model.cloud.preemptionpolicy import PreemptionPolicy
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    instance_hostname_context, render_hostname
+)
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -100,7 +103,7 @@ class LandscapeEmitter:
                     "name": resource.name,
                     "venue": venue_name,
                     "addresses": block.to_emitted_dict(),
-                    "tags": list(resource.tags),
+                    "tags": dict(resource.tags or {}),
                     "preemption_policy": self._resolve_policy(
                         resource=resource, instance_spec=ispec,
                     ),
@@ -162,7 +165,11 @@ class LandscapeEmitter:
         """
         rtnval: Dict[str, Dict[str, Any]] = {}
         for entry in self._spec.get("instances", []):
-            rtnval[entry["name"]] = entry
+            if isinstance(entry, dict):
+                rtnval[entry["name"]] = entry
+            else:
+                # A typed CloudInstance (MYT-766): index its dict form.
+                rtnval[entry.name] = entry.to_dict()
         return rtnval
 
     def _groups_index(self) -> Dict[str, str]:
@@ -222,16 +229,60 @@ class LandscapeEmitter:
                 )
                 cached_devices[provider] = []
 
+        wanted = self._join_hostnames(vpn_join=vpn_join,
+                                      instance_name=instance_name,
+                                      aspects=aspects)
         for device in cached_devices[provider]:
-            if device.get("hostname") == instance_name:
-                rtnval = {
-                    "provider": provider,
-                    "address": device.get("address", ""),
-                    "magic_dns": device.get("magic_dns", ""),
-                }
-                return rtnval
+            # IVPNControlPlane.list_devices returns VPNDeviceRecord objects
+            # (MYT-072); plain dicts from older control-plane adapters are
+            # still accepted.
+            if isinstance(device, dict):
+                hostname = device.get("hostname", None)
+                address = device.get("address", "")
+                magic_dns = device.get("magic_dns", "")
+            else:
+                hostname = getattr(device, "hostname", None)
+                address = getattr(device, "overlay_address", None) or ""
+                magic_dns = getattr(device, "magic_dns", None) or ""
+            if hostname is None or hostname not in wanted:
+                continue
+            rtnval = {
+                "provider": provider,
+                "address": address,
+                "magic_dns": magic_dns,
+            }
+            return rtnval
 
         rtnval = None
+        return rtnval
+
+    @staticmethod
+    def _join_hostnames(*, vpn_join: Any, instance_name: str,
+                        aspects: Any) -> List[str]:
+        """
+            The hostnames an instance's VPN device may be registered under:
+            the rendered ``hostname_template`` (what the bootstrap passes to
+            the VPN client) and the bare instance name.
+
+            :param vpn_join: VPN-join dict or VPNJoinSpec.
+            :param instance_name: Logical instance name.
+            :param aspects: Aspects (``runid`` feeds the ``{run_id}`` token).
+
+            :returns: Candidate hostnames, rendered one first.
+        """
+        if isinstance(vpn_join, dict):
+            template = vpn_join.get("hostname_template", None)
+        else:
+            template = getattr(vpn_join, "hostname_template", None)
+        rtnval: List[str] = []
+        if template is not None and len(template) > 0:
+            context = instance_hostname_context(
+                instance_name=instance_name,
+                run_id=getattr(aspects, "runid", None),
+            )
+            rtnval.append(render_hostname(template=template,
+                                          context=context))
+        rtnval.append(instance_name)
         return rtnval
 
     def _build_vpn_block(self) -> Dict[str, Any]:

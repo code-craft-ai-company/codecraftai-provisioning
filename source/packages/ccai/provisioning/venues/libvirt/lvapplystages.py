@@ -12,9 +12,14 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import ipaddress
+import os
+
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.cloudinit.nocloudisobuilder import build_nocloud_iso
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
+from ccai.provisioning.model.vpn.hostnametemplate import render_hostname
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -25,12 +30,17 @@ from ccai.provisioning.venues.libvirt.libvirtvenueconfig import (
 from ccai.provisioning.venues.libvirt.lvdomainxmlbuilder import (
     LvDomainXmlBuilder
 )
+from ccai.provisioning.venues.libvirt.lverrors import LvValidationError
+from ccai.provisioning.venues.libvirt.lvmetadatatranslator import (
+    LvMetadataTranslator
+)
 from ccai.provisioning.venues.libvirt.lvnaming import (
     boot_volume_name_for, resource_name_for, seed_volume_name_for
 )
 from ccai.provisioning.venues.libvirt.lvseedisobuilder import (
     LvSeedIsoBuilder
 )
+from ccai.provisioning.venues.runscope import raise_foreign_resource_conflict
 
 from ccai.provisioning.venuedrivers import require_venue_driver
 
@@ -45,6 +55,101 @@ from ccai.interop.libvirt.specs.libvirtvolumespec import LibvirtVolumeSpec
 
 # Gibibyte conversion factor for neutral GB volume sizing.
 _GIB = 1024 * 1024 * 1024
+
+
+def client_can_upload_volumes(*, client: Any) -> bool:
+    """
+        Whether the libvirt client can upload bytes into a volume.
+
+        The seed ISO is built locally and must be uploaded into its pool
+        volume (``virsh vol-upload``).  codecraftai-interop-libvirt 1.3.0
+        has no such call (upstream request); a client offering
+        ``volumes.upload_volume(*, pool_name, name, content, aspects)``
+        enables the seed route.
+
+        :param client: The libvirt interop client.
+
+        :returns: True when ``client.volumes.upload_volume`` is callable.
+    """
+    upload = getattr(getattr(client, "volumes", None), "upload_volume", None)
+    rtnval = upload is not None and callable(upload)
+    return rtnval
+
+
+def instance_needs_seed(*, instance: CloudInstance, keypairs: List[Any]) -> bool:
+    """
+        Whether an instance cannot be bootstrapped without a NoCloud seed.
+
+        :param instance: The neutral :class:`CloudInstance`.
+        :param keypairs: The spec's keypairs (their keys are injected
+            through the seed).
+
+        :returns: True when the instance declares bootstrap content
+            (keys, a VPN join, Python environments or a user-data script).
+    """
+    rtnval = (len(keypairs) > 0
+              or instance.vpn_join is not None
+              or instance.user_data_script is not None
+              or bool(instance.python_environments))
+    return rtnval
+
+
+def render_join_hostname(*, instance: CloudInstance, index: int,
+                         run_id: str) -> str:
+    """
+        Render an instance's VPN join hostname from its
+        ``vpn_join.hostname_template`` (MYT-418).
+
+        Documented template tokens: ``{name}`` (the instance name),
+        ``{instance_name}`` (alias of ``{name}``), ``{index}`` (the
+        instance's position in the spec) and ``{run_id}``.  Used at apply
+        (cloud-init) and at destroy (VPN de-registration by hostname).
+
+        :param instance: The neutral :class:`CloudInstance` (with vpn_join).
+        :param index: The instance's position in ``spec.instances``.
+        :param run_id: The provisioning run id.
+
+        :returns: The rendered, DNS-normalised hostname.
+    """
+    context: Dict[str, Any] = {"name": instance.name,
+                               "instance_name": instance.name,
+                               "index": index, "run_id": run_id}
+    rtnval = render_hostname(template=instance.vpn_join.hostname_template,
+                             context=context)
+    return rtnval
+
+
+def network_spec_for(*, venue_name: str, cidr: str) -> LibvirtNetworkSpec:
+    """
+        Build the NAT network spec of a neutral network (MYT-594).
+
+        The network's CIDR becomes the libvirt ``<ip>`` (first host as the
+        gateway) and a ``<dhcp>`` range over the remaining hosts.
+
+        :param venue_name: The venue-side network name.
+        :param cidr: The neutral network CIDR (IPv4).
+
+        :returns: A :class:`LibvirtNetworkSpec`.
+
+        :raises: LvValidationError for a CIDR libvirt cannot address.
+    """
+    try:
+        network = ipaddress.ip_network(cidr, strict=False)
+    except ValueError as xcpt:
+        err_msg = "libvirt network CIDR {!r} is not valid: {}".format(cidr, xcpt)
+        raise LvValidationError(err_msg) from xcpt
+    if network.version != 4 or network.num_addresses < 4:
+        err_msg_lines = ["libvirt NAT networks need an IPv4 CIDR with room "
+                         "for a gateway and a DHCP range (/30 or larger)."]
+        err_msg_lines.append("CIDR: {}".format(cidr))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise LvValidationError(err_msg)
+    gateway = network.network_address + 1
+    rtnval = LibvirtNetworkSpec(
+        name=venue_name, forward_mode="nat", ip_address=str(gateway),
+        netmask=str(network.netmask), dhcp_start=str(gateway + 1),
+        dhcp_end=str(network.broadcast_address - 1))
+    return rtnval
 
 
 class LvApplyResult:
@@ -100,7 +205,68 @@ class LvApplyStages:
             self._seed_builder: LvSeedIsoBuilder = seed_builder
         else:
             self._seed_builder = LvSeedIsoBuilder()
+        self._metadata_translator = LvMetadataTranslator()
+        self._legacy_names: bool = False
         return
+
+    def set_legacy_names(self, *, legacy: bool) -> None:
+        """
+            Select the pre-1.4 venue-side names for the current operation
+            (a run whose resources predate the rename, D42 P1).
+
+            :param legacy: Whether the run uses legacy names.
+        """
+        self._legacy_names = legacy
+        return
+
+    def check_base_images(self, *, spec: LibvirtSpec, aspects: Any) -> None:
+        """
+            Verify every instance's base-image volume exists before anything
+            is created (MYT-421): a missing image must not become a blank
+            boot disk.
+
+            :param spec: The :class:`LibvirtSpec`.
+            :param aspects: Behaviour control for the interop client.
+
+            :raises: LvValidationError naming the missing volumes.
+        """
+        if len(spec.instances) == 0:
+            return
+        live = set(volume.name for volume in self._client.volumes.list_volumes(
+            pool_name=self._config.base_image_pool, aspects=aspects))
+        missing: List[str] = []
+        for instance in spec.instances:
+            wanted = self._config.base_image_volume_for(
+                family=instance.image.family, version=instance.image.version)
+            if wanted not in live:
+                missing.append("{} -> {}".format(instance.name, wanted))
+        if len(missing) > 0:
+            err_msg_lines = ["Base-image volume(s) not found in the libvirt "
+                             "base-image pool; nothing was created."]
+            err_msg_lines.append("POOL: {}".format(self._config.base_image_pool))
+            for entry in missing:
+                err_msg_lines.append("    {}".format(entry))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise LvValidationError(err_msg)
+        return
+
+    def check_seed_route(self, *, spec: LibvirtSpec) -> List[str]:
+        """
+            List the instances that need a NoCloud seed the client cannot
+            deliver (MYT-084, D42).
+
+            :param spec: The :class:`LibvirtSpec`.
+
+            :returns: The instance names (empty when every seed is
+                deliverable or none is needed).
+        """
+        if client_can_upload_volumes(client=self._client):
+            rtnval: List[str] = []
+            return rtnval
+        rtnval = [instance.name for instance in spec.instances
+                  if instance_needs_seed(instance=instance,
+                                         keypairs=spec.keypairs)]
+        return rtnval
 
     def apply_networks_and_pools(self, *, spec: LibvirtSpec, run_id: str,
                                  result: LvApplyResult,
@@ -122,11 +288,12 @@ class LvApplyStages:
 
         for network in spec.networks:
             venue_name = resource_name_for(spec_name=network.name,
-                                           run_id=run_id)
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
             existed = venue_name in live_names
 
-            network_spec = LibvirtNetworkSpec(name=venue_name,
-                                              forward_mode="nat")
+            network_spec = network_spec_for(venue_name=venue_name,
+                                            cidr=network.cidr)
             defined = self._client.networks.define_network(
                 spec=network_spec, aspects=aspects
             )
@@ -166,7 +333,8 @@ class LvApplyStages:
 
         for volume in spec.volumes:
             venue_name = resource_name_for(spec_name=volume.name,
-                                           run_id=run_id)
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
             existed = venue_name in live_names
 
             capacity_bytes = volume.size_gb * _GIB
@@ -194,7 +362,8 @@ class LvApplyStages:
     def apply_domains(self, *, spec: LibvirtSpec, run_id: str,
                       result: LvApplyResult,
                       vpn_control_plane: Optional[Any],
-                      aspects: Any) -> None:
+                      aspects: Any,
+                      authkey_for: Optional[Dict[str, str]] = None) -> None:
         """
             Clone boot volumes, build seed ISOs, and define + start
             domains.
@@ -205,19 +374,35 @@ class LvApplyStages:
             :param vpn_control_plane: Optional ``IVPNControlPlane`` impl
                 used to mint VPN auth keys.
             :param aspects: Behaviour control for the interop client.
+            :param authkey_for: Map of instance name -> minted VPN auth key.
 
             :returns: ``None``.
+
+            :raises: ProvisioningOwnershipError when a domain with this
+                run's name carries another run's id.
         """
+        if authkey_for is None:
+            authkey_for = {}
         live = self._client.domains.list_domains(aspects=aspects)
         live_by_name: Dict[str, Any] = {}
         for domain in live:
             live_by_name[domain.name] = domain
 
-        for instance in spec.instances:
+        for index, instance in enumerate(spec.instances):
             venue_name = resource_name_for(spec_name=instance.name,
-                                           run_id=run_id)
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
             existing = live_by_name.get(venue_name, None)
             if existing is not None:
+                # D42 P2: never adopt or recreate a same-named domain whose
+                # embedded run id is another run's.
+                embedded = self._metadata_translator.extract_run_id(
+                    domain_xml=self._client.domains.get_domain_xml(
+                        name=venue_name, aspects=aspects))
+                if embedded != run_id:
+                    raise_foreign_resource_conflict(
+                        kind="domain", name=venue_name, marker=embedded,
+                        run_id=run_id, venue_name="libvirt")
                 drifted = self._domain_has_drifted(instance=instance,
                                                    existing=existing)
                 if drifted is not True:
@@ -233,18 +418,18 @@ class LvApplyStages:
                                                      aspects=aspects)
                 resource = self._create_domain(
                     spec=spec, instance=instance, run_id=run_id,
-                    venue_name=venue_name,
-                    vpn_control_plane=vpn_control_plane, result=result,
-                    aspects=aspects,
+                    venue_name=venue_name, index=index,
+                    authkey=authkey_for.get(instance.name, None),
+                    result=result, aspects=aspects,
                 )
                 result.updated.append(resource)
                 continue
 
             resource = self._create_domain(
                 spec=spec, instance=instance, run_id=run_id,
-                venue_name=venue_name,
-                vpn_control_plane=vpn_control_plane, result=result,
-                aspects=aspects,
+                venue_name=venue_name, index=index,
+                authkey=authkey_for.get(instance.name, None),
+                result=result, aspects=aspects,
             )
             result.created.append(resource)
         return
@@ -307,7 +492,8 @@ class LvApplyStages:
         paths: List[str] = []
         for volume in attached_volumes:
             venue_name = resource_name_for(spec_name=volume.name,
-                                           run_id=run_id)
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
             path = path_by_name.get(venue_name, None)
             if path is not None:
                 paths.append(path)
@@ -316,8 +502,8 @@ class LvApplyStages:
         return rtnval
 
     def _create_domain(self, *, spec: LibvirtSpec, instance: CloudInstance,
-                       run_id: str, venue_name: str,
-                       vpn_control_plane: Optional[Any],
+                       run_id: str, venue_name: str, index: int,
+                       authkey: Optional[str],
                        result: LvApplyResult,
                        aspects: Any) -> ProvisionedResource:
         """
@@ -328,12 +514,17 @@ class LvApplyStages:
             :param instance: The neutral :class:`CloudInstance`.
             :param run_id: The provisioning run id.
             :param venue_name: The venue-side domain name.
-            :param vpn_control_plane: Optional ``IVPNControlPlane`` impl.
+            :param index: The instance's position in ``spec.instances``.
+            :param authkey: The minted VPN auth key, or None.
             :param result: The :class:`LvApplyResult` accumulator.
             :param aspects: Behaviour control for the interop client.
 
             :returns: The :class:`ProvisionedResource` for the domain.
         """
+        rendered_hostname = venue_name
+        if instance.vpn_join is not None:
+            rendered_hostname = render_join_hostname(
+                instance=instance, index=index, run_id=run_id)
         network_name = self._network_name_for(spec=spec,
                                                instance=instance,
                                                run_id=run_id)
@@ -342,8 +533,8 @@ class LvApplyStages:
                                             aspects=aspects)
         seed_path = self._build_seed_iso(
             spec=spec, instance=instance, run_id=run_id,
-            venue_name=venue_name,
-            vpn_control_plane=vpn_control_plane, aspects=aspects,
+            venue_name=venue_name, rendered_hostname=rendered_hostname,
+            authkey=authkey, aspects=aspects,
         )
         data_disk_paths = self._data_disk_paths_for(
             spec=spec, instance=instance, run_id=run_id, aspects=aspects,
@@ -375,7 +566,10 @@ class LvApplyStages:
                 "instance_id": defined.uuid,
                 "venue_name": venue_name,
                 "vpn_provider": instance.vpn_join.provider,
-                "vpn_device_id": venue_name,
+                "vpn_hostname": rendered_hostname,
+                # The control plane assigns the device id at join time; it
+                # is resolved by hostname at destroy (MYT-595).
+                "vpn_device_id": None,
             })
         rtnval = resource
         return rtnval
@@ -389,12 +583,26 @@ class LvApplyStages:
             :param instance: The neutral :class:`CloudInstance`.
             :param run_id: The provisioning run id.
 
-            :returns: The venue-side network name; the first spec
-                network when the instance names no subnet match.
+            :returns: The venue-side network of the instance's ``subnet``
+                (a network name, or a subnet whose ``network`` it names);
+                the first spec network when nothing matches.
         """
+        wanted = instance.subnet
+        for subnet in spec.subnets:
+            if subnet.name == wanted:
+                wanted = subnet.network
+                break
+        for network in spec.networks:
+            if network.name == wanted:
+                rtnval = resource_name_for(spec_name=network.name,
+                                           run_id=run_id,
+                                           legacy=self._legacy_names)
+                return rtnval
+
         for network in spec.networks:
             rtnval = resource_name_for(spec_name=network.name,
-                                       run_id=run_id)
+                                       run_id=run_id,
+                                       legacy=self._legacy_names)
             return rtnval
 
         rtnval = "default"
@@ -427,8 +635,20 @@ class LvApplyStages:
                 backing_path = base_volume.path
                 backing_format = base_volume.volume_format
 
+        if backing_path is None:
+            # MYT-421: never create a blank boot disk for a missing image.
+            err_msg_lines = ["Base-image volume not found in the libvirt "
+                             "base-image pool."]
+            err_msg_lines.append("INSTANCE: {}".format(instance.name))
+            err_msg_lines.append("VOLUME: {}".format(base_volume_name))
+            err_msg_lines.append("POOL: {}".format(
+                self._config.base_image_pool))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise LvValidationError(err_msg)
+
         boot_name = boot_volume_name_for(
-            instance_spec_name=instance.name, run_id=run_id
+            instance_spec_name=instance.name, run_id=run_id,
+            legacy=self._legacy_names
         )
         capacity_bytes = 20 * _GIB
 
@@ -446,51 +666,67 @@ class LvApplyStages:
 
     def _build_seed_iso(self, *, spec: LibvirtSpec,
                         instance: CloudInstance, run_id: str,
-                        venue_name: str,
-                        vpn_control_plane: Optional[Any],
+                        venue_name: str, rendered_hostname: str,
+                        authkey: Optional[str],
                         aspects: Any) -> Optional[str]:
         """
-            Build and upload the cloud-init seed ISO for a domain.
+            Build the cloud-init NoCloud seed ISO locally and upload it into
+            its pool volume (MYT-084).
 
             :param spec: The :class:`LibvirtSpec`.
             :param instance: The neutral :class:`CloudInstance`.
             :param run_id: The provisioning run id.
-            :param venue_name: The venue-side domain name (hostname).
-            :param vpn_control_plane: Optional ``IVPNControlPlane`` impl.
+            :param venue_name: The venue-side domain name (instance-id).
+            :param rendered_hostname: The guest hostname.
+            :param authkey: The minted VPN auth key, or None.
             :param aspects: Behaviour control for the interop client.
 
             :returns: The on-host seed-ISO path, or ``None`` when the
-                domain needs no seed.
+                domain needs no seed and the client cannot upload one.
+
+            :raises: LvValidationError when the instance needs a seed the
+                client cannot deliver (validate reports this up front).
         """
-        authkey = ""
-        if instance.vpn_join is not None and vpn_control_plane is not None:
-            minted = getattr(vpn_control_plane, "minted_authkey", "")
-            if minted is not None:
-                authkey = minted
+        if not client_can_upload_volumes(client=self._client):
+            if instance_needs_seed(instance=instance, keypairs=spec.keypairs):
+                err_msg_lines = [
+                    "The instance needs a cloud-init seed, but the libvirt "
+                    "client cannot upload one (no volumes.upload_volume in "
+                    "codecraftai-interop-libvirt)."]
+                err_msg_lines.append("INSTANCE: {}".format(instance.name))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise LvValidationError(err_msg)
+            rtnval: Optional[str] = None
+            return rtnval
 
         user_data = self._seed_builder.render_user_data(
-            instance=instance, keypairs=spec.keypairs, authkey=authkey,
-            rendered_hostname=venue_name,
+            instance=instance, keypairs=spec.keypairs,
+            authkey=authkey if authkey is not None else "",
+            rendered_hostname=rendered_hostname,
         )
         meta_data = self._seed_builder.render_meta_data(
-            instance_id=venue_name, rendered_hostname=venue_name
+            instance_id=venue_name, rendered_hostname=rendered_hostname
         )
-
         seed_volume_name = seed_volume_name_for(
-            instance_spec_name=instance.name, run_id=run_id
+            instance_spec_name=instance.name, run_id=run_id,
+            legacy=self._legacy_names
         )
-        capacity_bytes = 4 * 1024 * 1024
+        image = build_nocloud_iso(user_data=user_data, meta_data=meta_data)
+
         seed_volume_spec = LibvirtVolumeSpec(name=seed_volume_name,
-                                             capacity_bytes=capacity_bytes,
+                                             capacity_bytes=len(image),
                                              volume_format="raw")
-        uploaded = self._client.volumes.create_volume(
+        created = self._client.volumes.create_volume(
             pool_name=self._config.cloudinit_pool, spec=seed_volume_spec,
             aspects=aspects,
         )
-
-        payload = self._seed_builder.build(user_data=user_data,
-                                           meta_data=meta_data,
-                                           network_config="",
-                                           iso_path=uploaded.path)
-        rtnval = payload.iso_path
+        # The builder stages the documents (and their content hash) as
+        # before; the ISO itself is built in-process and uploaded.
+        self._seed_builder.build(user_data=user_data, meta_data=meta_data,
+                                 network_config="", iso_path=created.path)
+        self._client.volumes.upload_volume(
+            pool_name=self._config.cloudinit_pool, name=seed_volume_name,
+            content=image, aspects=aspects,
+        )
+        rtnval = created.path
         return rtnval

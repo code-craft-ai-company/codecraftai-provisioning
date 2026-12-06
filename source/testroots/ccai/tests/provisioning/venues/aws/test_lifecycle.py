@@ -37,6 +37,9 @@ from ccai.provisioning.venues.aws.awsspec import AwsSpec
 
 from ccai.tests.provisioning.venues.aws._fakeaws import FakeAwsSessionFactory
 from ccai.tests.provisioning.venues.aws._specfactory import basic_spec
+from ccai.tests.provisioning.venues._vpncontrolplanedouble import (
+    RecordingVPNControlPlane
+)
 
 
 def _new_provisioner(*, venue, credential, region_config, spec,
@@ -123,9 +126,12 @@ def test_apply_with_vpn_join_injects_user_data(venue, credential,
     """
     spec = basic_spec(with_vpn=True)
     factory = FakeAwsSessionFactory()
+    # MYT-076 (D42 P5, MYT-081 test doubles): the auth key now comes from a
+    # protocol-conformant control plane's mint_authkey.
+    vpn = RecordingVPNControlPlane()
     provisioner = _new_provisioner(
         venue=venue, credential=credential, region_config=region_config,
-        spec=spec, session_factory=factory,
+        spec=spec, session_factory=factory, vpn_control_plane=vpn,
     )
     provisioner.apply(aspects=aspects)
 
@@ -284,27 +290,6 @@ def test_preemption_policy_reacquire_uses_spot(venue, credential,
     return
 
 
-class _RecordingVPN:
-    """
-        Minimal mock IVPNControlPlane recording delete_device calls.
-    """
-
-    def __init__(self) -> None:
-        """
-            Construct.
-        """
-        self.deleted_ids: list = []
-        self.minted_authkey: str = "tskey-test"
-        return
-
-    def delete_device(self, *, device_id: str, aspects) -> None:
-        """
-            Record the deletion.
-        """
-        self.deleted_ids.append(device_id)
-        return
-
-
 def test_plan_emits_delete_for_owned_orphan(venue, credential,
                                             region_config, aspects) -> None:
     """
@@ -358,7 +343,7 @@ def test_destroy_calls_vpn_delete_device(venue, credential, region_config,
         invokes the control plane delete_device.
     """
     spec = basic_spec(with_vpn=True)
-    vpn = _RecordingVPN()
+    vpn = RecordingVPNControlPlane()
     provisioner = _new_provisioner(
         venue=venue, credential=credential, region_config=region_config,
         spec=spec, vpn_control_plane=vpn,

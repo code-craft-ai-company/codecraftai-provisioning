@@ -109,10 +109,12 @@ class LambdalabsCloudProvisioner(CloudProvisioner):
         self._output_root: str = output_root
 
         self._plan_builder = LlPlanBuilder(client=client,
-                                           resolver=self._resolver)
+                                           resolver=self._resolver,
+                                           output_root=output_root)
         self._apply_stages = LlApplyStages(client=client,
                                            resolver=self._resolver)
-        self._destroy_stages = LlDestroyStages(client=client)
+        self._destroy_stages = LlDestroyStages(client=client,
+                                               output_root=output_root)
         self._inventory = LlInventory(client=client,
                                       output_root=output_root)
 
@@ -384,7 +386,8 @@ class LambdalabsCloudProvisioner(CloudProvisioner):
             :returns: A list of :class:`ProvisionedResource` records.
         """
         run_id = self._run_id(aspects=aspects)
-        resources = self._inventory.list_run(run_id=run_id, aspects=aspects)
+        resources = self._inventory.list_run(run_id=run_id, aspects=aspects,
+                                             spec=self._spec)
         self._inventory.persist(run_id=run_id, resources=resources)
         rtnval = resources
         return rtnval

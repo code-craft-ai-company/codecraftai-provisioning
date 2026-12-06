@@ -11,11 +11,17 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
-from typing import Any, Dict, List
+import posixpath
+import shlex
+
+from typing import Any, Dict, List, Optional
 
 from ccai.interfaces.vpnjoinspec import VPNJoinSpec
 from ccai.provisioning.cloudinit.cloudinitrenderererror import (
     CloudInitRendererError
+)
+from ccai.provisioning.cloudinit.twingateconnectorsettings import (
+    TwingateConnectorSettings
 )
 from ccai.provisioning.cloudinit.secretquoting import (
     quote_for_shell, write_authkey_file_block
@@ -159,6 +165,11 @@ def _build_twingate_bringup(*, advertise_routes: List[str]) -> str:
     """
         Build the Twingate connector bring-up script.
 
+        The connector service reads its settings from
+        ``/etc/twingate/connector.conf`` (written by cloud-init); nothing is
+        passed through the environment, which a systemd unit would not
+        inherit anyway (MYT-588).
+
         :param advertise_routes: Optional advertised CIDRs (informational).
 
         :returns: The shell script body.
@@ -166,10 +177,8 @@ def _build_twingate_bringup(*, advertise_routes: List[str]) -> str:
     lines: List[str] = []
     lines.append("#!/bin/bash")
     lines.append("set -euo pipefail")
-    lines.append("TOKEN=\"$(cat /etc/twingate/connector.conf)\"")
-    lines.append("export TWINGATE_ACCESS_TOKEN=\"${TOKEN}\"")
     lines.append("systemctl enable twingate-connector")
-    lines.append("systemctl start twingate-connector")
+    lines.append("systemctl restart twingate-connector")
     for cidr in advertise_routes:
         quoted = quote_for_shell(value=cidr)
         lines.append("echo route={} >> /etc/twingate/routes.list".format(
@@ -179,17 +188,20 @@ def _build_twingate_bringup(*, advertise_routes: List[str]) -> str:
     return rtnval
 
 
-def render_cloud_init(*, spec: VPNJoinSpec, authkey: str,
+def render_cloud_init(*, spec: VPNJoinSpec, authkey: Optional[str],
                       rendered_hostname: str,
-                      image_family: str) -> Dict[str, Any]:
+                      image_family: str,
+                      twingate_connector: Optional[TwingateConnectorSettings] = None
+                      ) -> Dict[str, Any]:
     """
         Render the cloud-init YAML fragment for the given VPN join spec.
 
         :param spec: The VPNJoinSpec.
-        :param authkey: Minted auth key (Tailscale) or connector token
-                        (Twingate).
+        :param authkey: Minted auth key (Tailscale; unused for Twingate).
         :param rendered_hostname: Hostname computed from the host template.
         :param image_family: Image family (ubuntu, debian, rhel, ...).
+        :param twingate_connector: The connector settings, required for a
+                                   Twingate join.
 
         :returns: A dict suitable for ``yaml.safe_dump``.
         :raises: CloudInitRendererError
@@ -203,6 +215,13 @@ def render_cloud_init(*, spec: VPNJoinSpec, authkey: str,
     runcmd: List[Any] = []
 
     if spec.provider == "tailscale":
+        # MYT-076: there is no placeholder key.  The venues mint through
+        # venues.vpnauthkeys.mint_vpn_authkey, which refuses to return an
+        # empty key; None or "" (nothing minted) is rejected here.
+        if authkey is None or len(authkey) == 0:
+            raise CloudInitRendererError(
+                "A Tailscale join needs a minted auth key."
+            )
         write_files.append(write_authkey_file_block(authkey=authkey))
         bringup = _build_tailscale_bringup(
             rendered_hostname=rendered_hostname,
@@ -220,11 +239,17 @@ def render_cloud_init(*, spec: VPNJoinSpec, authkey: str,
                                            provider="tailscale"))
         runcmd.append(["/etc/tailscale/bringup.sh"])
     elif spec.provider == "twingate":
+        if twingate_connector is None:
+            raise CloudInitRendererError(
+                "A Twingate join needs TwingateConnectorSettings (network, "
+                "access token, refresh token); connector tokens are never "
+                "minted."
+            )
         write_files.append({
             "path": "/etc/twingate/connector.conf",
             "owner": "root:root",
             "permissions": "0400",
-            "content": authkey,
+            "content": twingate_connector.render_connector_conf(),
         })
         bringup = _build_twingate_bringup(advertise_routes=advertise_routes)
         write_files.append({
@@ -247,16 +272,67 @@ def render_cloud_init(*, spec: VPNJoinSpec, authkey: str,
     return rtnval
 
 
-def render_azure_cse(*, spec: VPNJoinSpec, authkey: str,
+def _render_windows_tailscale(*, spec: VPNJoinSpec, authkey: str,
+                              rendered_hostname: str) -> str:
+    """
+        Build the PowerShell command that installs and joins Tailscale.
+
+        :param spec: VPNJoinSpec (provider tailscale).
+        :param authkey: Minted auth key.
+        :param rendered_hostname: Hostname for the VM.
+
+        :returns: The ``commandToExecute`` string.
+    """
+    def _ps_quote(value: str) -> str:
+        rtnval = "'{}'".format(value.replace("'", "''"))
+        return rtnval
+
+    tags = list(spec.advertise_tags) if spec.advertise_tags is not None else []
+    routes = list(spec.advertise_routes) if spec.advertise_routes is not None else []
+    up_parts = [
+        "tailscale up",
+        "--auth-key={}".format(_ps_quote(authkey)),
+        "--hostname={}".format(_ps_quote(rendered_hostname)),
+        "--advertise-tags={}".format(_ps_quote(",".join(tags))),
+    ]
+    if len(routes) > 0:
+        up_parts.append("--advertise-routes={}".format(
+            _ps_quote(",".join(routes))))
+    if spec.exit_node is True:
+        up_parts.append("--advertise-exit-node")
+
+    ps_lines: List[str] = []
+    ps_lines.append("$ErrorActionPreference = 'Stop'")
+    ps_lines.append(
+        "Invoke-WebRequest "
+        "https://pkgs.tailscale.com/stable/tailscale-setup.exe "
+        "-OutFile tailscale-setup.exe"
+    )
+    ps_lines.append("./tailscale-setup.exe /quiet")
+    ps_lines.append(" ".join(up_parts))
+    ps_script = "; ".join(ps_lines)
+    rtnval = (
+        "powershell -ExecutionPolicy Unrestricted -Command \""
+        + ps_script.replace("\"", "\\\"")
+        + "\""
+    )
+    return rtnval
+
+
+def render_azure_cse(*, spec: VPNJoinSpec, authkey: Optional[str],
                      rendered_hostname: str,
-                     image_family: str) -> Dict[str, Any]:
+                     image_family: str,
+                     twingate_connector: Optional[TwingateConnectorSettings] = None
+                     ) -> Dict[str, Any]:
     """
         Render the Azure Custom Script Extension payload.
 
         :param spec: VPNJoinSpec.
-        :param authkey: Minted auth key.
+        :param authkey: Minted auth key (Tailscale).
         :param rendered_hostname: Hostname for the VM.
         :param image_family: Image family.
+        :param twingate_connector: Connector settings for a Twingate join
+                                   (Linux only).
 
         :returns: A dict with ``settings`` and ``protectedSettings`` keys.
         :raises: CloudInitRendererError
@@ -264,29 +340,18 @@ def render_azure_cse(*, spec: VPNJoinSpec, authkey: str,
     family = _validate_image_family(image_family=image_family)
 
     if family == ImageFamily.WINDOWS_SERVER:
-        host_quoted = rendered_hostname.replace("'", "''")
-        tags = list(spec.advertise_tags) if spec.advertise_tags is not None else []
-        tag_arg = ",".join(tags).replace("'", "''")
-        ps_lines: List[str] = []
-        ps_lines.append("$ErrorActionPreference = 'Stop'")
-        ps_lines.append(
-            "Invoke-WebRequest "
-            "https://pkgs.tailscale.com/stable/tailscale-setup.exe "
-            "-OutFile tailscale-setup.exe"
-        )
-        ps_lines.append("./tailscale-setup.exe /quiet")
-        ps_lines.append(
-            "tailscale up "
-            "--auth-key='{}' --hostname='{}' --advertise-tags='{}'".format(
-                authkey.replace("'", "''"), host_quoted, tag_arg
+        # MYT-396: the Windows branch only knows how to join Tailscale; a
+        # Twingate connector (Linux-only) must never be fed to tailscale up.
+        if spec.provider != "tailscale":
+            err_msg = ("VPN provider {!r} is not supported on Windows guests; "
+                       "only tailscale is.").format(spec.provider)
+            raise CloudInitRendererError(err_msg)
+        if authkey is None or len(authkey) == 0:
+            raise CloudInitRendererError(
+                "A Tailscale join needs a minted auth key."
             )
-        )
-        ps_script = "; ".join(ps_lines)
-        command_to_execute = (
-            "powershell -ExecutionPolicy Unrestricted -Command \""
-            + ps_script.replace("\"", "\\\"")
-            + "\""
-        )
+        command_to_execute = _render_windows_tailscale(
+            spec=spec, authkey=authkey, rendered_hostname=rendered_hostname)
         # The auth key is embedded in commandToExecute. The Azure CSE
         # treats the ``settings`` block as public (visible in plain VM
         # extension settings) and the ``protectedSettings`` block as
@@ -305,20 +370,24 @@ def render_azure_cse(*, spec: VPNJoinSpec, authkey: str,
     # Linux family — wrap the cloud-init renderer's runcmd as a shell script.
     base = render_cloud_init(spec=spec, authkey=authkey,
                              rendered_hostname=rendered_hostname,
-                             image_family=image_family)
+                             image_family=image_family,
+                             twingate_connector=twingate_connector)
     shell_lines: List[str] = []
     for write_file in base["write_files"]:
+        parent_q = quote_for_shell(
+            value=posixpath.dirname(write_file["path"]) or "/")
         path_q = quote_for_shell(value=write_file["path"])
         content_q = quote_for_shell(value=write_file["content"])
         perms_q = quote_for_shell(value=write_file["permissions"])
         shell_lines.append(
-            "install -m {} /dev/null {}; printf %s {} > {}".format(
-                perms_q, path_q, content_q, path_q
+            "mkdir -p {}; install -m {} /dev/null {}; printf %s {} > {}".format(
+                parent_q, perms_q, path_q, content_q, path_q
             )
         )
     for entry in base["runcmd"]:
         if isinstance(entry, list):
-            shell_lines.append(" ".join(entry))
+            # MYT-396: keep each argv element one shell word.
+            shell_lines.append(shlex.join([str(item) for item in entry]))
         else:
             shell_lines.append(str(entry))
 
@@ -336,9 +405,12 @@ def render_azure_cse(*, spec: VPNJoinSpec, authkey: str,
     return rtnval
 
 
-def render_vsphere_guest_customization(*, spec: VPNJoinSpec, authkey: str,
+def render_vsphere_guest_customization(*, spec: VPNJoinSpec,
+                                       authkey: Optional[str],
                                        rendered_hostname: str,
-                                       image_family: str
+                                       image_family: str,
+                                       twingate_connector: Optional[
+                                           TwingateConnectorSettings] = None
                                        ) -> Dict[str, Any]:
     """
         Render the vSphere VmGuestCustomizationSpec-compatible payload.
@@ -347,6 +419,7 @@ def render_vsphere_guest_customization(*, spec: VPNJoinSpec, authkey: str,
         :param authkey: Minted auth key.
         :param rendered_hostname: Hostname for the guest.
         :param image_family: Image family.
+        :param twingate_connector: Connector settings for a Twingate join.
 
         :returns: A dict with ``userData`` (Linux) or ``runOnceCommands``
                   (Windows).
@@ -357,7 +430,8 @@ def render_vsphere_guest_customization(*, spec: VPNJoinSpec, authkey: str,
     if family == ImageFamily.WINDOWS_SERVER:
         cse = render_azure_cse(spec=spec, authkey=authkey,
                                rendered_hostname=rendered_hostname,
-                               image_family=image_family)
+                               image_family=image_family,
+                               twingate_connector=twingate_connector)
         command_to_execute = cse["protectedSettings"]["commandToExecute"]
         rtnval = {
             "hostname": rendered_hostname,
@@ -367,7 +441,8 @@ def render_vsphere_guest_customization(*, spec: VPNJoinSpec, authkey: str,
 
     base = render_cloud_init(spec=spec, authkey=authkey,
                              rendered_hostname=rendered_hostname,
-                             image_family=image_family)
+                             image_family=image_family,
+                             twingate_connector=twingate_connector)
     rtnval = {
         "hostname": rendered_hostname,
         "userData": base,

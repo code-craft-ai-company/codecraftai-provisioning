@@ -13,6 +13,8 @@ __credits__ = []
 
 import base64
 import os
+import secrets
+import string
 
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -30,6 +32,10 @@ from ccai.provisioning.model.cloud.cloudinstancesizecatalog import (
 )
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
 from ccai.provisioning.model.cloud.preemptionpolicy import PreemptionPolicy
+from ccai.provisioning.model.vpn.hostnametemplate import (
+    render_instance_hostname
+)
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
@@ -63,6 +69,33 @@ _INFINIBAND_FAMILIES = frozenset({
     "Standard_NC40ads_H100_v5",
     "Standard_NC80adis_H100_v5",
 })
+
+
+# Azure Windows admin passwords: 12..123 characters from at least three of
+# lower, upper, digit, special (MYT-010).
+_PASSWORD_LENGTH: int = 24
+_PASSWORD_SPECIALS: str = "!@#%^*-_=+"
+
+
+def generate_admin_password(*, length: int = _PASSWORD_LENGTH) -> str:
+    """
+        Generate a random Windows admin password meeting Azure's complexity
+        rules (MYT-010).  Never derived from any identifier.
+
+        :param length: Password length (>= 12).
+
+        :returns: The password.
+    """
+    rng = secrets.SystemRandom()
+    classes = (string.ascii_lowercase, string.ascii_uppercase, string.digits,
+               _PASSWORD_SPECIALS)
+    chars = [secrets.choice(group) for group in classes]
+    alphabet = "".join(classes)
+    while len(chars) < max(length, 12):
+        chars.append(secrets.choice(alphabet))
+    rng.shuffle(chars)
+    rtnval = "".join(chars)
+    return rtnval
 
 
 def is_infiniband_sku(*, vm_size: str) -> bool:
@@ -180,20 +213,26 @@ class VmManager:
         return rtnval
 
     def render_custom_data(self, *, instance: CloudInstance,
-                           authkey: str) -> str:
+                           authkey: Optional[str],
+                           run_id: Optional[str] = None,
+                           index: int = 0) -> str:
         """
             Render the cloud-init body for a Linux VM ``custom_data``.
 
             :param instance: The CloudInstance.
             :param authkey: Minted auth-key value.
+            :param run_id: Run id for the ``{run_id}`` hostname token.
+            :param index: Instance position for the ``{index}`` token.
 
             :returns: A ``#cloud-config`` body, or "" when no vpn_join is set.
+
+            :raises: SchemaSemanticError for an unknown hostname token.
         """
         rendered_hostname: Optional[str] = None
         if instance.vpn_join is not None:
-            rendered_hostname = instance.vpn_join.hostname_template.replace(
-                "{instance_name}", instance.name
-            )
+            # MYT-768: shared renderer, unknown tokens fail.
+            rendered_hostname = render_instance_hostname(
+                instance=instance, index=index, run_id=run_id)
 
         # The shared composer folds VPN join, Python environments and the
         # raw user_data_script into one document.
@@ -205,18 +244,21 @@ class VmManager:
         return rtnval
 
     def render_windows_cse(self, *, instance: CloudInstance,
-                           authkey: str) -> Dict[str, Any]:
+                           authkey: Optional[str],
+                           run_id: Optional[str] = None,
+                           index: int = 0) -> Dict[str, Any]:
         """
             Render the Custom Script Extension payload for a Windows VM.
 
             :param instance: The CloudInstance.
             :param authkey: Minted auth-key value.
+            :param run_id: Run id for the ``{run_id}`` hostname token.
+            :param index: Instance position for the ``{index}`` token.
 
             :returns: A dict with ``settings`` / ``protectedSettings`` keys.
         """
-        rendered_hostname = instance.vpn_join.hostname_template.replace(
-            "{instance_name}", instance.name
-        )
+        rendered_hostname = render_instance_hostname(
+            instance=instance, index=index, run_id=run_id)
         rtnval = render_azure_cse(
             spec=instance.vpn_join, authkey=authkey,
             rendered_hostname=rendered_hostname,
@@ -245,7 +287,9 @@ class VmManager:
                admin_public_key: Optional[str],
                default_tags: List[Dict[str, str]],
                authkey: Optional[str],
-               aspects: Any
+               aspects: Any,
+               index: int = 0,
+               data_disks: Optional[List[Dict[str, Any]]] = None
                ) -> Tuple[ProvisionedResource, Dict[str, Any]]:
         """
             Match-then-act create-or-reuse for an Azure VM.
@@ -259,9 +303,13 @@ class VmManager:
             :param default_tags: Venue default tags.
             :param authkey: Pre-minted VPN authkey (when vpn_join is set).
             :param aspects: Aspects.
+            :param index: Instance position (``{index}`` hostname token).
+            :param data_disks: Managed disks to attach at create (MYT-406):
+                               ``{"name", "id", "lun"}`` entries.
 
             :returns: (ProvisionedResource, info-dict including
-                      ``vpn_device_id`` and ``custom_data``).
+                      ``vpn_device_id``, ``custom_data`` and, for a new
+                      Windows VM, the generated ``admin_password``).
         """
         client = self._compute()
         existing = self.find(resource_group=resource_group,
@@ -292,13 +340,18 @@ class VmManager:
 
         custom_data_body = ""
         cse_payload: Optional[Dict[str, Any]] = None
-        effective_authkey = authkey if authkey is not None else "PLACEHOLDER"
+        admin_password: Optional[str] = None
 
         if is_windows:
-            os_profile["admin_password"] = "Azur3-{}-Pa55!".format(run_id[:8])
+            # MYT-010: random per VM, never derived from the run id; handed
+            # back once through info (the engine's bootstrap-secret channel)
+            # and never stored in attributes.
+            admin_password = generate_admin_password()
+            os_profile["admin_password"] = admin_password
             if desired.vpn_join is not None:
                 cse_payload = self.render_windows_cse(
-                    instance=desired, authkey=effective_authkey
+                    instance=desired, authkey=authkey, run_id=run_id,
+                    index=index,
                 )
         else:
             linux_config: Dict[str, Any] = {
@@ -314,7 +367,7 @@ class VmManager:
             os_profile["linux_configuration"] = linux_config
 
             custom_data_body = self.render_custom_data(
-                instance=desired, authkey=effective_authkey
+                instance=desired, authkey=authkey, run_id=run_id, index=index,
             )
             if len(custom_data_body) > 0:
                 os_profile["custom_data"] = base64.b64encode(
@@ -326,13 +379,29 @@ class VmManager:
                               extra=dict(desired.tags),
                               defaults=default_tags)
 
+        # MYT-159: the OS disk and the NIC are deleted with the VM.
+        storage_profile: Dict[str, Any] = {
+            "image_reference": image_ref,
+            "os_disk": {"create_option": "FromImage",
+                        "delete_option": "Delete"},
+        }
+        # MYT-406: attached volumes are data disks of the VM.
+        if data_disks:
+            storage_profile["data_disks"] = [
+                {"lun": entry["lun"], "name": entry["name"],
+                 "create_option": "Attach",
+                 "managed_disk": {"id": entry["id"]},
+                 "delete_option": "Detach"}
+                for entry in data_disks
+            ]
         params: Dict[str, Any] = {
             "location": location,
             "hardware_profile": {"vm_size": vm_size},
-            "storage_profile": {"image_reference": image_ref},
+            "storage_profile": storage_profile,
             "os_profile": os_profile,
             "network_profile": {
-                "network_interfaces": [{"id": nic_id, "primary": True}],
+                "network_interfaces": [{"id": nic_id, "primary": True,
+                                        "delete_option": "Delete"}],
             },
             "tags": tags,
         }
@@ -411,6 +480,8 @@ class VmManager:
         info["vpn_device_id"] = None
         info["custom_data"] = custom_data_body
         info["cse_payload"] = cse_payload
+        if admin_password is not None:
+            info["admin_password"] = admin_password
         rtnval = (rtnval_resource, info)
         return rtnval
 
@@ -434,19 +505,27 @@ class VmManager:
         return rtnval
 
     def destroy(self, *, resource_group: str,
-                run_id: str, aspects: Any) -> List[Dict[str, Any]]:
+                run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None
+                ) -> List[Dict[str, Any]]:
         """
-            Destroy every owned VM in the ResourceGroup for the run.
+            Destroy every owned VM in the ResourceGroup for the run, waiting
+            on each delete poller (MYT-157) so the NICs, disks and public IPs
+            that follow are no longer in use.
 
             :param resource_group: ResourceGroup name.
             :param run_id: Run identifier.
-            :param aspects: Aspects.
+            :param aspects: Aspects (bound the delete pollers).
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of dicts ``{"vm_name", "vpn_device_id",
                       "had_vpn_join"}``.
         """
         client = self._compute()
         records: List[Dict[str, Any]] = []
+        local_sweep = sweep if sweep is not None else DestroySweep(
+            venue_name="azure")
         try:
             listing = list(client.virtual_machines.list(
                 resource_group_name=resource_group
@@ -473,15 +552,16 @@ class VmManager:
                 "had_vpn_join": flat.get("ccai:vpn-provider",
                                          None) is not None,
             })
-            try:
-                client.virtual_machines.begin_delete(
-                    resource_group_name=resource_group, vm_name=vm_name
-                )
-            except Exception:
-                # Best-effort teardown; a failed delete must not stop the remaining
-                # resources of the run from being torn down.
-                pass
+            local_sweep.run(
+                step="{} {}".format(self.KIND, vm_name),
+                func=lambda vm_name=vm_name: resolve_poller(
+                    poller=client.virtual_machines.begin_delete(
+                        resource_group_name=resource_group, vm_name=vm_name),
+                    aspects=aspects,
+                    description="delete vm {}".format(vm_name)))
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = records
         return rtnval
 

@@ -62,7 +62,9 @@ class FakeGpuType:
 
 class FakePod:
     """
-        A minimal stand-in for the interop ``RunpodPod`` record.
+        A minimal stand-in for the interop ``RunpodPod`` record (REST v2
+        shape: the actual ``status``, with ``desired_status`` kept as an
+        alias as in restclient-runpod 2.x).
     """
 
     def __init__(self, *, pod_id: str, name: str,
@@ -75,7 +77,7 @@ class FakePod:
             :param pod_id: The pod identifier.
             :param name: The pod name.
             :param gpu_type_id: The pod GPU type.
-            :param desired_status: The pod desired status.
+            :param desired_status: The pod status.
             :param public_ip: The pod public IP.
 
             :returns: ``None``.
@@ -83,8 +85,21 @@ class FakePod:
         self.pod_id = pod_id
         self.name = name
         self.gpu_type_id = gpu_type_id
-        self.desired_status = desired_status
+        self.status = desired_status
         self.public_ip = public_ip
+        return
+
+    @property
+    def desired_status(self) -> str:
+        """
+            Alias of :attr:`status`.
+        """
+        rtnval = self.status
+        return rtnval
+
+    @desired_status.setter
+    def desired_status(self, value: str) -> None:
+        self.status = value
         return
 
 

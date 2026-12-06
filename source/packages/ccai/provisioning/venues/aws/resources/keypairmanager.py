@@ -11,8 +11,11 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import base64
+
 from typing import Any, Dict, List, Optional
 
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.model.cloud.cloudkeypair import CloudKeyPair
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
@@ -75,14 +78,10 @@ class KeyPairManager:
         """
         client = self._ec2()
         filters = owner_filters(run_id=run_id, resource_name=name)
-        try:
-            response = client.describe_key_pairs(Filters=filters)
-        except Exception:
-            rtnval: Optional[Dict[str, Any]] = None
-            return rtnval
+        response = client.describe_key_pairs(Filters=filters)
         pairs = response.get("KeyPairs", [])
         if len(pairs) == 0:
-            rtnval = None
+            rtnval: Optional[Dict[str, Any]] = None
             return rtnval
         rtnval = pairs[0]
         return rtnval
@@ -114,7 +113,11 @@ class KeyPairManager:
             aws_name = self._aws_keyname(run_id=run_id, name=desired.name)
             created = client.import_key_pair(
                 KeyName=aws_name,
-                PublicKeyMaterial=desired.public_key_material.encode("utf-8"),
+                # NEW-A1: the query API takes PublicKeyMaterial as a blob,
+                # i.e. base64 text; restclient-aws sends values verbatim.
+                PublicKeyMaterial=base64.b64encode(
+                    desired.public_key_material.encode("utf-8")
+                ).decode("ascii"),
                 TagSpecifications=tag_specs,
             )
             existing = {
@@ -137,12 +140,15 @@ class KeyPairManager:
         )
         return rtnval
 
-    def destroy(self, *, run_id: str, aspects: Any) -> List[str]:
+    def destroy(self, *, run_id: str, aspects: Any,
+                sweep: Optional[DestroySweep] = None) -> List[str]:
         """
             Destroy every owned key pair for the run.
 
             :param run_id: Run identifier.
             :param aspects: Aspects.
+            :param sweep: The destroy sweep collecting failures (D42 P3);
+                          when None, failures are raised at the end.
 
             :returns: List of destroyed KeyPair ids.
         """
@@ -153,32 +159,27 @@ class KeyPairManager:
              "Values": ["codecraftai-provisioning"]},
             {"Name": "tag:ccai:owner", "Values": [run_id]},
         ]
-        try:
-            response = client.describe_key_pairs(Filters=owner_only)
-        except Exception:
-            rtnval = deleted
-            return rtnval
+        local_sweep = sweep if sweep is not None else DestroySweep(venue_name="aws")
+        response = client.describe_key_pairs(Filters=owner_only)
 
         for pair in response.get("KeyPairs", []):
             kp_id = pair.get("KeyPairId", "")
             kp_name = pair.get("KeyName", "")
-            deleted_one = False
             if len(kp_name) > 0:
-                try:
-                    client.delete_key_pair(KeyName=kp_name)
-                    deleted.append(kp_id if len(kp_id) > 0 else kp_name)
-                    deleted_one = True
-                except Exception:
-                    deleted_one = False
-            if deleted_one is False and len(kp_id) > 0:
-                try:
-                    client.delete_key_pair(KeyPairId=kp_id)
-                    deleted.append(kp_id)
-                except Exception:
-                    # Best-effort teardown sweep; a resource that fails to delete is left out
-                    # of the returned list and the sweep continues with the remaining resources.
-                    pass
+                done = local_sweep.attempt(
+                    step="key pair {}".format(kp_name),
+                    func=lambda kp_name=kp_name: client.delete_key_pair(
+                        KeyName=kp_name))
+            else:
+                done = local_sweep.attempt(
+                    step="key pair {}".format(kp_id),
+                    func=lambda kp_id=kp_id: client.delete_key_pair(
+                        KeyPairId=kp_id))
+            if done:
+                deleted.append(kp_id if len(kp_id) > 0 else kp_name)
 
+        if sweep is None:
+            local_sweep.raise_if_failed()
         rtnval = deleted
         return rtnval
 

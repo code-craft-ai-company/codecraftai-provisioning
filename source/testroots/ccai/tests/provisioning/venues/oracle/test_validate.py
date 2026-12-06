@@ -217,10 +217,11 @@ def test_validate_subnet_containment(venue, credential, region_config,
     return
 
 
-def test_validate_accepts_oci_rdma_on_bm_gpu(venue, credential,
-                                             region_config, aspects) -> None:
+def test_validate_rejects_oci_rdma_until_compute_clusters(
+        venue, credential, region_config, aspects) -> None:
     """
-        OCI_RDMA on a BM.GPU shape validates successfully.
+        MYT-167 (D42): OCI_RDMA, even on a BM.GPU shape, is rejected until
+        restclient-oracle offers Compute Clusters.
     """
     spec = basic_spec(
         instance_size="BM.GPU.H100.8",
@@ -231,6 +232,7 @@ def test_validate_accepts_oci_rdma_on_bm_gpu(venue, credential,
         venue=venue, credential=credential, region_config=region_config,
         spec=spec,
     )
-    result = provisioner.validate(aspects=aspects)
-    assert result.ok is True
+    with testbase.raises(OciValidationError) as excinfo:
+        provisioner.validate(aspects=aspects)
+    assert "Compute Clusters" in str(excinfo.value)
     return
