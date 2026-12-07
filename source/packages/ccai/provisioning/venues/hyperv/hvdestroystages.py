@@ -21,7 +21,7 @@ from ccai.provisioning.venues.hyperv.hvnotestranslator import (
 from ccai.provisioning.venues.hyperv.hvresolver import HvResolver
 from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.hyperv.hvapplystages import (
-    delete_cidata_iso, render_join_hostname
+    boot_vhdx_path, data_vhdx_path, delete_cidata_iso, render_join_hostname
 )
 from ccai.provisioning.venues.vpncleanup import (
     delete_vpn_device, deregister_devices_by_hostname
@@ -126,13 +126,16 @@ class HvDestroyStages:
                 # VHDX (e.g. an existing_id-backed data disk) is left in place.
                 if vol.name not in owned_volumes:
                     continue
-                data_vhdx = self._resolver._join(
-                    root=self._host_config.vhd_root,
-                    leaf="{}-data.vhdx".format(vol.name))
+                # The path is built inside the step, so a name that is not a
+                # plain file name part is a recorded refusal, never a delete.
                 sweep.run(step="volume {}".format(vol.name),
-                          func=lambda path=data_vhdx:
-                          self._client.vhdx.delete_vhdx(path=path,
-                                                        aspects=aspects))
+                          func=lambda name=vol.name:
+                          self._client.vhdx.delete_vhdx(
+                              path=data_vhdx_path(
+                                  resolver=self._resolver,
+                                  host_config=self._host_config,
+                                  volume_name=name),
+                              aspects=aspects))
 
         # De-register VPN devices durably: each VPN-joined instance joins the
         # tailnet under the hostname apply rendered from its vpn_join
@@ -184,12 +187,14 @@ class HvDestroyStages:
             # The boot disk and the cidata ISO are still in use by the VM;
             # leave them (the VM step failure is already recorded).
             return
-        boot_vhdx = self._resolver._join(
-            root=self._host_config.vhd_root,
-            leaf="{}-boot.vhdx".format(vm_name))
+        # The VM name comes from the host: the path is built (and checked)
+        # inside the step, so an unsafe name is a recorded refusal.
         sweep.run(step="boot vhdx {}".format(vm_name),
                   func=lambda: self._client.vhdx.delete_vhdx(
-                      path=boot_vhdx, aspects=aspects))
+                      path=boot_vhdx_path(resolver=self._resolver,
+                                          host_config=self._host_config,
+                                          instance_name=vm_name),
+                      aspects=aspects))
         self._delete_iso(vm_name=vm_name, sweep=sweep, aspects=aspects)
         return
 

@@ -44,7 +44,10 @@ from ccai.provisioning.provisioningdestroyerror import (
 from ccai.provisioning.provisioningownershiperror import (
     ProvisioningOwnershipError
 )
-from ccai.provisioning.venues.hyperv.hvapplystages import cidata_iso_path
+from ccai.provisioning.venues.hyperv.hvapplystages import (
+    boot_vhdx_path, cidata_iso_path, data_vhdx_path, host_name_part_problem,
+    vm_folder_path
+)
 from ccai.provisioning.venues.hyperv.hverrors import HvValidationError
 from ccai.provisioning.venues.hyperv.hvnotestranslator import (
     HvNotesTranslator
@@ -61,7 +64,8 @@ from ccai.tests.provisioning.venues.hyperv._mockclient import (
     MockHypervClient
 )
 from ccai.tests.provisioning.venues.hyperv._specfactory import (
-    make_basic_spec, make_instance, make_keypair, make_network, make_vpn_join
+    make_basic_spec, make_instance, make_keypair, make_network, make_volume,
+    make_vpn_join
 )
 from ccai.tests.provisioning.venues.hyperv.factories import (
     FakeVpnControlPlane
@@ -810,19 +814,22 @@ def test_d49_cidata_iso_path_is_under_iso_root():
 def test_d49_destroy_never_deletes_by_an_unsafe_vm_name():
     """
         D49: an owned VM whose host-side name is not a plain file name gets
-        no ISO delete; the refusal is reported as a sweep failure.
+        no ISO delete and (Hyper-V names follow-up) no boot VHDX delete; each
+        refusal is reported as a sweep failure.
     """
     client = MockHypervClient()
     log: List[Dict[str, Any]] = []
     client.host = _Recorder(inner=client.host, log=log, group="host")
+    client.vhdx = _Recorder(inner=client.vhdx, log=log, group="vhdx")
     client.seed_vm(name="..\\evil", notes=HvNotesTranslator().encode(
         neutral_tags=None, run_id="hvrun01"))
     prov = _provisioner(client=client, spec=None)
     with testbase.raises(ProvisioningDestroyError) as caught:
         prov.destroy(aspects=_aspects(confirm=True))
     steps = [step for step, _ in caught.exception.failures]
-    assert steps == ["cidata iso ..\\evil"], steps
+    assert steps == ["boot vhdx ..\\evil", "cidata iso ..\\evil"], steps
     assert [e for e in log if e["call"] == "host.delete_file"] == []
+    assert [e for e in log if e["call"] == "vhdx.delete_vhdx"] == []
     return
 
 
@@ -919,3 +926,90 @@ def test_d49_real_host_cidata_iso_is_deleted():
     raise SkipError("Needs a real Hyper-V host (pwsh over WinRM or "
                     "OpenSSH) and codecraftai-interop-hyperv 1.5.0; the "
                     "unit suite covers the deletes with a mock client.")
+
+
+# ----------------------------------------------------------------------
+# Hyper-V names: every host path built from a VM or volume name
+# ----------------------------------------------------------------------
+_UNSAFE_HOST_NAMES = ["..\\evil", "a/b", "C:x", "vm\nx", "", "vm*", "vm|x",
+                      ".", "..", "vm.", "vm ", "CON", "nul", "com1.txt",
+                      "LPT9"]
+
+
+@testbase.parametrize("name", _UNSAFE_HOST_NAMES + [None, 3])
+def test_host_name_part_problem_refuses_names_that_are_not_plain(name):
+    assert host_name_part_problem(name) is not None
+    return
+
+
+@testbase.parametrize("name", ["vm-app", "web.01", "CONSOLE", "com10",
+                               "data_vol"])
+def test_host_name_part_problem_accepts_plain_names(name):
+    assert host_name_part_problem(name) is None
+    return
+
+
+@testbase.parametrize("name", _UNSAFE_HOST_NAMES)
+def test_host_paths_are_never_built_from_an_unsafe_name(name):
+    """
+        The boot VHDX, VM folder and data VHDX paths, like the cidata ISO
+        path, refuse a name that could leave their root directory.
+    """
+    host_config = HvHostConfig(host="hv-host")
+    for build in (lambda: boot_vhdx_path(resolver=_RESOLVER, host_config=host_config, instance_name=name),
+                  lambda: vm_folder_path(resolver=_RESOLVER, host_config=host_config, instance_name=name),
+                  lambda: data_vhdx_path(resolver=_RESOLVER, host_config=host_config, volume_name=name),
+                  lambda: cidata_iso_path(resolver=_RESOLVER, host_config=host_config, instance_name=name)):
+        with testbase.raises(HvValidationError):
+            build()
+    return
+
+
+def test_host_paths_are_under_their_roots():
+    host_config = HvHostConfig(host="hv-host")
+    assert boot_vhdx_path(resolver=_RESOLVER, host_config=host_config, instance_name="vm-app") == \
+        _RESOLVER._join(root=host_config.vhd_root, leaf="vm-app-boot.vhdx")
+    assert vm_folder_path(resolver=_RESOLVER, host_config=host_config, instance_name="vm-app") == \
+        _RESOLVER._join(root=host_config.vm_root, leaf="vm-app")
+    assert data_vhdx_path(resolver=_RESOLVER, host_config=host_config, volume_name="data-vol") == \
+        _RESOLVER._join(root=host_config.vhd_root, leaf="data-vol-data.vhdx")
+    return
+
+
+def test_validate_reports_unsafe_vm_and_volume_names_before_apply():
+    """
+        validate names each instance and volume whose name is not a plain
+        file name part; nothing reaches the host.
+    """
+    client = MockHypervClient()
+    spec = make_basic_spec(with_volume=True)
+    spec.instances[0] = make_instance(name="..")
+    spec.volumes[0] = make_volume(name="CON", attached_to="..")
+    prov = _provisioner(client=client, spec=spec)
+    with testbase.raises(HvValidationError) as caught:
+        prov.validate(aspects=_aspects())
+    text = str(caught.exception)
+    assert "VM name as a host file name, and '..'" in text, text
+    assert "volume name as a host file name, and 'CON'" in text, text
+    assert client.vms_state == {}
+    return
+
+
+def test_destroy_refuses_to_delete_a_data_disk_by_an_unsafe_volume_name():
+    """
+        A data volume this run created whose name is not a plain file name
+        part is a recorded refusal, never a delete outside vhd_root.
+    """
+    client = MockHypervClient()
+    log: List[Dict[str, Any]] = []
+    client.vhdx = _Recorder(inner=client.vhdx, log=log, group="vhdx")
+    spec = make_basic_spec(with_volume=True)
+    spec.volumes[0] = make_volume(name="..\\..\\Windows\\x", attached_to="vm-app")
+    prov = _provisioner(client=client, spec=spec)
+    prov._last_created_volumes.append(spec.volumes[0].name)
+    with testbase.raises(ProvisioningDestroyError) as caught:
+        prov.destroy(aspects=_aspects(confirm=True))
+    steps = [step for step, _ in caught.exception.failures]
+    assert "volume ..\\..\\Windows\\x" in steps, steps
+    assert [e for e in log if e["call"] == "vhdx.delete_vhdx"] == []
+    return

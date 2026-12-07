@@ -15,6 +15,7 @@ __credits__ = []
 from typing import Any, Dict, List
 
 from ccai.provisioning.model.cloud.plannedaction import PlannedAction
+from ccai.provisioning.venues.hyperv.hvapplystages import data_vhdx_path
 from ccai.provisioning.model.cloud.plannedactionintent import (
     PlannedActionIntent
 )
@@ -142,8 +143,9 @@ class HvPlanBuilder:
 
             :returns: The host VHDX path string.
         """
-        rtnval = self._resolver._join(root=self._host_config.vhd_root,
-                                      leaf="{}-data.vhdx".format(volume_name))
+        rtnval = data_vhdx_path(resolver=self._resolver,
+                                host_config=self._host_config,
+                                volume_name=volume_name)
         return rtnval
 
     def _index_switches(self, *, aspects: Any) -> Dict[str, Any]:

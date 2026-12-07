@@ -69,6 +69,61 @@ SETUP_COMPLETE_GUEST_PATH = "Windows/Setup/Scripts/SetupComplete.cmd"
 #: Windows forbids in a file name.
 _UNSAFE_LEAF_CHARS = frozenset('\\/:*?"<>|')
 
+#: Device names Windows reserves for any file name part, with or without an
+#: extension ("NUL", "con.txt").
+_RESERVED_DEVICE_NAMES = frozenset(
+    ["CON", "PRN", "AUX", "NUL"]
+    + ["COM{}".format(index) for index in range(1, 10)]
+    + ["LPT{}".format(index) for index in range(1, 10)])
+
+
+def host_name_part_problem(name: Any) -> Optional[str]:
+    """
+        Why a name may not become part of a file or folder name on the
+        Hyper-V host, or None when it may.
+
+        Refused: anything that is not a non-empty str, a path separator,
+        ``:``, a character Windows forbids in a file name, a control
+        character, ``.`` and ``..``, a trailing dot or space (Windows drops
+        them, so two names would share one path) and a reserved device name
+        (``CON``, ``NUL``, ``COM1`` ...).
+
+        :param name: The VM or volume name.
+
+        :returns: A short reason, or None.
+    """
+    rtnval = None
+    if not isinstance(name, str) or len(name) == 0:
+        rtnval = "it is empty or not text"
+    elif any(ch in _UNSAFE_LEAF_CHARS or ord(ch) < 32 for ch in name):
+        rtnval = "it contains a path separator, ':' or a character Windows forbids in a file name"
+    elif name in (".", ".."):
+        rtnval = "it is a relative directory reference"
+    elif name.endswith(".") or name.endswith(" "):
+        rtnval = "it ends with a dot or a space"
+    elif name.split(".", 1)[0].upper() in _RESERVED_DEVICE_NAMES:
+        rtnval = "it is a device name Windows reserves"
+    return rtnval
+
+
+def check_host_name_part(*, name: Any, kind: str, purpose: str) -> str:
+    """
+        :param name: The VM or volume name.
+        :param kind: What the name names, for the message ("VM", "volume").
+        :param purpose: What the path is for, for the message.
+
+        :returns: ``name``, when it is a plain file name part.
+
+        :raises: HvValidationError when :func:`host_name_part_problem`
+            refuses it.
+    """
+    problem = host_name_part_problem(name)
+    if problem is not None:
+        err_msg = ("Hyper-V venue refuses to build a {} from the {} name {!r}: "
+                   "it is not a plain file name ({}).").format(purpose, kind, name, problem)
+        raise HvValidationError(err_msg)
+    return name
+
 
 def cidata_iso_path(*, resolver: Any, host_config: HvHostConfig,
                     instance_name: str) -> str:
@@ -88,21 +143,60 @@ def cidata_iso_path(*, resolver: Any, host_config: HvHostConfig,
 
         :returns: The ISO path on the host.
 
-        :raises: HvValidationError when the name is empty, not a str, or
-            carries a path separator, ``:``, a character Windows forbids in
-            a file name, or a control character.
+        :raises: HvValidationError when the name is not a plain file name
+            part (see :func:`host_name_part_problem`).
     """
-    unsafe = (not isinstance(instance_name, str)
-              or len(instance_name) == 0
-              or any(ch in _UNSAFE_LEAF_CHARS or ord(ch) < 32
-                     for ch in instance_name))
-    if unsafe is True:
-        err_msg = ("Hyper-V venue refuses to build a cidata ISO path from "
-                   "the VM name {!r}: it is not a plain file name."
-                   ).format(instance_name)
-        raise HvValidationError(err_msg)
+    check_host_name_part(name=instance_name, kind="VM", purpose="cidata ISO path")
     rtnval = resolver._join(root=host_config.iso_root,
                             leaf="{}-cidata.iso".format(instance_name))
+    return rtnval
+
+
+def boot_vhdx_path(*, resolver: Any, host_config: HvHostConfig,
+                   instance_name: str) -> str:
+    """
+        The host path of an instance's differencing boot disk:
+        ``<vhd_root>\\<instance_name>-boot.vhdx``.  Apply creates it and
+        destroy deletes it from the same path; destroy takes the VM name
+        from the host, so the name is checked like the cidata ISO's.
+
+        :raises: HvValidationError when the name is not a plain file name
+            part (see :func:`host_name_part_problem`).
+    """
+    check_host_name_part(name=instance_name, kind="VM", purpose="boot VHDX path")
+    rtnval = resolver._join(root=host_config.vhd_root,
+                            leaf="{}-boot.vhdx".format(instance_name))
+    return rtnval
+
+
+def vm_folder_path(*, resolver: Any, host_config: HvHostConfig,
+                   instance_name: str) -> str:
+    """
+        The host folder New-VM keeps an instance's configuration in:
+        ``<vm_root>\\<instance_name>``.  The name is the whole folder name,
+        so ``..`` would point at the parent of ``vm_root``.
+
+        :raises: HvValidationError when the name is not a plain file name
+            part (see :func:`host_name_part_problem`).
+    """
+    check_host_name_part(name=instance_name, kind="VM", purpose="VM folder path")
+    rtnval = resolver._join(root=host_config.vm_root, leaf=instance_name)
+    return rtnval
+
+
+def data_vhdx_path(*, resolver: Any, host_config: HvHostConfig,
+                   volume_name: str) -> str:
+    """
+        The host path of a data volume's disk:
+        ``<vhd_root>\\<volume_name>-data.vhdx``; plan, apply and destroy
+        all build it here.
+
+        :raises: HvValidationError when the name is not a plain file name
+            part (see :func:`host_name_part_problem`).
+    """
+    check_host_name_part(name=volume_name, kind="volume", purpose="data VHDX path")
+    rtnval = resolver._join(root=host_config.vhd_root,
+                            leaf="{}-data.vhdx".format(volume_name))
     return rtnval
 
 
@@ -455,16 +549,17 @@ class HvApplyStages:
                     and instance_needs_bootstrap_file(instance=inst,
                                                       is_windows=is_windows))
 
-        boot_vhdx = self._resolver._join(root=self._host_config.vhd_root,
-                                         leaf="{}-boot.vhdx".format(
-                                             inst.name))
+        boot_vhdx = boot_vhdx_path(resolver=self._resolver,
+                                   host_config=self._host_config,
+                                   instance_name=inst.name)
         boot_spec = HypervVhdxSpec(path=boot_vhdx,
                                    size_bytes=hardware.disk_bytes,
                                    dynamic=True, parent_path=parent_vhd)
         self._client.vhdx.new_vhdx(spec=boot_spec, aspects=aspects)
 
-        vm_path = self._resolver._join(root=self._host_config.vm_root,
-                                       leaf=inst.name)
+        vm_path = vm_folder_path(resolver=self._resolver,
+                                 host_config=self._host_config,
+                                 instance_name=inst.name)
         generation = 2
         create_spec = HypervVmCreateSpec(
             name=inst.name,
@@ -799,6 +894,7 @@ class HvApplyStages:
 
             :returns: The host VHDX path string.
         """
-        rtnval = self._resolver._join(root=self._host_config.vhd_root,
-                                      leaf="{}-data.vhdx".format(volume_name))
+        rtnval = data_vhdx_path(resolver=self._resolver,
+                                host_config=self._host_config,
+                                volume_name=volume_name)
         return rtnval
