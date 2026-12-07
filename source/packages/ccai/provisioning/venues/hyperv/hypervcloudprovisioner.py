@@ -42,7 +42,7 @@ from ccai.provisioning.model.cloud.provisioningresult import (
 )
 from ccai.provisioning.model.cloud.validationresult import ValidationResult
 
-from ccai.provisioning.venues.hyperv.hvapplystages import HvApplyStages
+from ccai.provisioning.venues.hyperv.hvapplystages import HvApplyStages, host_name_part_problem
 from ccai.provisioning.venues.hyperv.hvcloudinitrenderer import (
     HvCloudInitRenderer
 )
@@ -234,6 +234,20 @@ class HypervCloudProvisioner(CloudProvisioner):
 
         for inst in spec.instances:
             self._validate_instance(instance=inst, errors=errors)
+
+        # Instance and volume names become host file and folder names (the
+        # boot and data VHDX, the VM folder, the cidata ISO): each must be a
+        # plain file name part, so no path can leave its root directory.
+        for kind, resources in (("VM", spec.instances), ("volume", spec.volumes)):
+            for resource in resources:
+                problem = host_name_part_problem(resource.name)
+                if problem is not None:
+                    errors.append({
+                        "resource": str(resource.name),
+                        "error": ("Hyper-V uses the {} name as a host file name, "
+                                  "and {!r} is not a plain file name: {}.").format(
+                                      kind, resource.name, problem),
+                    })
 
         # MYT-082: the cidata ISO / SetupComplete.cmd reach the host through
         # host.write_file / vhdx.inject_file; a client without them

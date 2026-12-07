@@ -53,6 +53,19 @@ the shared M6 `vpncloudinitrenderer` and folded into the NoCloud
 (Windows).  Destroy de-registers VPN devices through the injected
 `IVPNControlPlane`.
 
+## Host paths
+
+VM and volume names become file and folder names on the host:
+`<vhd_root>\<vm>-boot.vhdx`, `<vm_root>\<vm>`, `<vhd_root>\<volume>-data.vhdx`
+and `<iso_root>\<vm>-cidata.iso`. Each path is built in one helper in
+`hvapplystages.py` (`boot_vhdx_path`, `vm_folder_path`, `data_vhdx_path`,
+`cidata_iso_path`), which refuses a name that is not a plain file name part:
+a path separator, `:`, a character Windows forbids, a control character,
+`.` or `..`, a trailing dot or space, or a reserved device name (`CON`,
+`NUL`, `COM1` ...). validate reports such instance and volume names before
+apply; destroy, which takes VM names back from the host, records a refused
+delete as a sweep failure instead of deleting outside the root directory.
+
 ## Bootstrap delivery
 
 For a Linux guest the NoCloud `cidata` ISO is built in-process and written

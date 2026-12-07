@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-provisioning"
-version = "1.6.0"
+version = "1.7.0"
 description = "Code Craft AI - Provisioning Package"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
