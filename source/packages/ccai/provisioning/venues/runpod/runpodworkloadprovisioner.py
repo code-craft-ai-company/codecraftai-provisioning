@@ -172,6 +172,23 @@ class RunpodWorkloadProvisioner(WorkloadProvisioner):
                 err_msg_lines.append("INTERCONNECT KIND: {}".format(kind))
                 raise RpValidationError(os.linesep.join(err_msg_lines))
 
+        # A Twingate connector is a systemd service installed on a Linux
+        # host by cloud-init (D80); a RunPod pod is a container started from
+        # its image with no cloud-init, and the start script only knows how
+        # to join Tailscale.
+        twingate_joins = sorted(
+            name for name, vpn_join in spec.vpn_joins.items()
+            if getattr(vpn_join, "provider", None) == "twingate")
+        if len(twingate_joins) > 0:
+            err_msg_lines = ["Twingate vpn_joins are not supported on RunPod."]
+            err_msg_lines.append("A Twingate connector is installed by "
+                                 "cloud-init on a Linux host; RunPod pods "
+                                 "have no cloud-init and the start script "
+                                 "joins Tailscale only.")
+            err_msg_lines.append("WORKLOADS: {}".format(
+                ", ".join(twingate_joins)))
+            raise RpValidationError(os.linesep.join(err_msg_lines))
+
         # Soft warnings — RunPod exposes none of these.
         for label, items in (("CloudNetwork", spec.networks),
                               ("CloudSubnet", spec.subnets),
@@ -422,6 +439,11 @@ class RunpodWorkloadProvisioner(WorkloadProvisioner):
             return rtnval
 
         for workload_name, vpn_join in self._spec.vpn_joins.items():
+            if getattr(vpn_join, "provider", None) == "twingate":
+                err_msg_lines = ["Twingate vpn_joins are not supported on "
+                                 "RunPod (see validate)."]
+                err_msg_lines.append("WORKLOAD: {}".format(workload_name))
+                raise RpValidationError(os.linesep.join(err_msg_lines))
             tags = list(getattr(vpn_join, "advertise_tags", []))
             authkey = self._vpn_control_plane.mint_authkey(
                 reusable=False,

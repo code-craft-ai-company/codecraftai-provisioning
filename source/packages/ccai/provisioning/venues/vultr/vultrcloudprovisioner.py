@@ -45,6 +45,7 @@ from ccai.provisioning.venues.vultr.vultrplanbuilder import (
 )
 from ccai.provisioning.venues.vultr.vultrresolver import VultrResolver
 from ccai.provisioning.venues.vultr.vultrspec import VultrSpec
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 
 
 # WEKA / Lustre-class shared filesystems Vultr has no managed service for.
@@ -214,6 +215,12 @@ class VultrCloudProvisioner(CloudProvisioner):
                         "error": ("Accelerator model {!r} is not available "
                                   "on Vultr.").format(model),
                     })
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='vultr'))
 
         if len(errors) > 0:
             err_msg_lines = ["VultrCloudProvisioner.validate found errors."]

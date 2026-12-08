@@ -115,16 +115,107 @@ def is_windows_family(*, image_family: str) -> bool: ...
 
 ## Twingate Branch
 
-For `spec.provider == "twingate"` the renderer:
+For `spec.provider == "twingate"` (D80) the venue's `mint_vpn_authkey` returns a
+`TwingateConnectorKey` (`model/vpn/twingatejoin.py`), not an auth key. Minting
+calls nothing remote. When the renderer renders the bootstrap of an instance
+it is about to create, it resolves the key:
 
-1. Installs the `twingate` package via the Twingate apt or yum repo.
-2. Writes `/etc/twingate/connector.conf` with the connector token (analogous to
-   auth-key write_files block, mode 0400, root-only).
-3. Enables the `twingate-connector` systemd service.
-4. Honours `spec.advertise_routes` by emitting connector resource declarations.
+1. Look up the Remote Network named by `vpn_join.network` (`remoteNetwork(name:)`).
+   Create it if it is missing, and record it as created by this run.
+2. Find the run's connector by name in that Remote Network, or create it with
+   `connectorCreate`. The name is `vpn_join.hostname_template` rendered with
+   `{name}`, `{instance_name}` and `{run_id}`. Both `{run_id}` and a
+   per-instance token (`{name}` or `{instance_name}`) are required; `{index}`
+   and unknown tokens are refused. Validation also refuses two instances that
+   would render the same name, because connector tokens cannot be shared and
+   generating them again invalidates the first host's pair. At apply, a
+   connector this run minted for one instance is never re-tokened for another.
+3. Call `connectorGenerateTokens` once. A failure after step 1 or 2 removes what
+   this call created before the error propagates.
 
-The Twingate connector does not give the host an overlay IP — the renderer reflects
-this by emitting NO additional hostname registration step (per §3 plan asymmetry).
+The renderer then writes:
+
+- `/etc/twingate/connector.conf` (0400, root): `TWINGATE_NETWORK=<network slug>`,
+  `TWINGATE_ACCESS_TOKEN`, `TWINGATE_REFRESH_TOKEN`. These are the three keys
+  documented at https://www.twingate.com/docs/connectors-on-linux. Values are
+  limited to a token/URL character set.
+- `/etc/twingate/bringup.sh` (0700). It moves `connector.conf` aside, reads the
+  three keys into the environment (it never `source`s the file and never puts a
+  value on a command line), and runs Twingate's
+  `https://binaries.twingate.com/connector/setup.sh`. That script installs
+  `twingate-connector` from packages.twingate.com, writes `connector.conf` 0600
+  and runs `systemctl enable --now twingate-connector`. bringup.sh then deletes
+  the staged copy. It has no `set -x` and echoes no value.
+- One `runcmd` entry: `["/etc/twingate/bringup.sh"]`. No token is in `runcmd`.
+
+Tokens get the same treatment as the Tailscale auth key. They are never logged
+(`TwingateConnectorKey` / `TwingateConnectorTokens` / `TwingateConnectorSettings`
+reprs are redacted), and persisted state redacts `connector.conf` write_files.
+NoCloud cidata staging (0700 dir, 0600 files) and the destroy-time ISO
+deletion apply because the tokens travel in user-data. A re-apply that finds the
+instance renders nothing, so it neither creates a second connector nor
+regenerates (and so invalidates) the tokens of a running one.
+
+`advertise_routes` / `advertise_tags` are refused for Twingate. Routes are
+Twingate Resources, which this join does not manage. Windows images are refused,
+because the connector is Linux only.
+
+Images: Twingate's setup script installs with `apt-get` or `dnf` and exits
+"not supported" otherwise. Validation therefore accepts Ubuntu, Debian, Fedora,
+RHEL / Rocky / AlmaLinux 8 or newer, and Amazon Linux 2023 or newer. It refuses
+RHEL 7 and Amazon Linux 2, which have only yum. The check uses the declared
+`image.family` / `image.version`. A custom image that declares a family it
+does not match cannot be detected; there the setup script fails at boot and
+the connector stays offline.
+
+Every venue that renders cloud-init runs these checks in `validate()` via
+`vpn_join_errors`, so nothing is created in Twingate for a spec that cannot
+work. RunPod and CoreWeave refuse Twingate joins outright.
+
+The API key behind the control plane must have the **Read, Write & Provision**
+level, which `connectorGenerateTokens` requires
+(https://www.twingate.com/docs/api-overview). A weaker key fails with an error
+naming that level. The Admin API allows 20 writes per minute; each joined
+instance costs two writes (create, generate tokens). The client re-sends 429
+answers within its retry budget (restclient-twingate `AspectsTwingate`), so
+large runs slow down instead of failing.
+
+The Twingate connector does not give the host an overlay IP, so the renderer
+emits no hostname registration step (per §3 plan asymmetry).
+
+### Destroy
+
+`CloudProvisioner.destroy` runs the venue's `_destroy_impl` and then deletes the
+run's connectors through `destroy_twingate_joins`, attempting every step. The
+connector cleanup runs even when the venue teardown raises. A
+`ProvisioningDestroyError` is merged with the cleanup failures; any other error
+propagates unchanged after the cleanup (ConfigurationError / SemanticError are
+never caught). Connectors are found by the names recomputed from the spec and
+run id, and by the recorded ids. A connector that is already gone counts as
+deleted. A Remote Network is deleted only when the run's record says the run
+created it and it holds no connector and no resource. Whatever could not be
+deleted, for example after the rate-limit retries ran out, is logged as "left
+behind" and raised as `ProvisioningDestroyError`; the next destroy retries it.
+
+The engine records the connectors (`vpn_connector`) and run-created Remote
+Networks (`vpn_remote_network`, `created_by_run`) in the venue's apply result,
+even when apply fails, and VERIFY does not look for them in venue inventory.
+With a state store, `ProvisioningEngine.destroy` and a re-apply of the same
+run id first rebuild the run's Twingate record from those entries in
+`result.yaml`. A destroy in a fresh process therefore also deletes the Remote
+Network the run created, and a re-apply keeps the created-by-run flag. After a
+re-apply, connectors whose instance left the spec are deleted, and so are
+run-created Remote Networks that nothing uses any more, once empty.
+
+A `TwingateConnectorKey` is copied as itself (copies never create a second
+connector) and pickles to its plain marker string: neither the control plane
+(which holds the API key) nor resolved tokens are serialised.
+
+The control plane is the venue's `vpn_control_plane`. For a Twingate join it must
+be a `ccai.restclient.twingate.TwingateClient` from
+`codecraftai-restclient-twingate>=1.4.0` (checked at mint; this package does not
+declare the dependency). RunPod and CoreWeave refuse Twingate joins, because
+neither has cloud-init.
 
 ---
 

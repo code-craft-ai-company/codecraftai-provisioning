@@ -45,6 +45,7 @@ from ccai.provisioning.venues.lambdalabs.llsidecartag import LlSidecarTag
 from ccai.provisioning.venues.lambdalabs.lambdalabsspec import (
     LambdalabsSpec
 )
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 
 from ccai.credentials.lambdalabsapikeycredential import (
     LambdalabsApiKeyCredential
@@ -259,6 +260,12 @@ class LambdalabsCloudProvisioner(CloudProvisioner):
                                             resolution.instance_type_slug
                                         ),
                         })
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='lambdalabs'))
 
         if len(errors) > 0:
             err_msg_lines = [
