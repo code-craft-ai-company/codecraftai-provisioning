@@ -56,7 +56,10 @@ from ccai.provisioning.venues.nebius.nebiuslabeltranslator import (
 )
 from ccai.provisioning.venues.nebius.nebiusownership import sg_references
 from ccai.provisioning.venues.nebius.nebiusplanbuilder import (
-    NebiusPlanBuilder
+    ATTACH_FILESYSTEMS_KEY, NebiusPlanBuilder
+)
+from ccai.provisioning.venues.nebius.nebiuspreflight import (
+    preflight_problems
 )
 from ccai.provisioning.venues.nebius.nebiusresolver import NebiusResolver
 from ccai.provisioning.venues.nebius.nebiusspec import NebiusSpec
@@ -66,14 +69,6 @@ from ccai.provisioning.venues.nebius.nebiususerdatarenderer import (
 
 
 # Neutral interconnect kinds that map onto a Nebius GPU Cluster.
-# Instance security groups are refused until restclient-nebius can attach a
-# group to a VM network interface (NebiusVmSpec has no field for it; D42 P4,
-# upstream follow-up).
-_INSTANCE_SG_UNSUPPORTED = (
-    "Nebius instance security_groups are not supported yet: "
-    "codecraftai-restclient-nebius cannot attach a security group to a VM "
-    "network interface. Remove security_groups from the instance.")
-
 _IB_INTERCONNECT_KINDS = frozenset({
     "INFINIBAND_HDR", "INFINIBAND_NDR", "INFINIBAND_XDR",
 })
@@ -83,12 +78,15 @@ class NebiusCloudProvisioner(CloudProvisioner):
     """
         Nebius-venue concrete :class:`CloudProvisioner` implementation.
 
-        Realises the neutral resource model on Nebius: CloudNetwork→VPC,
-        CloudSubnet→subnet, CloudSecurityGroup→security-group,
-        CloudInstance→VM (GPU SKU via the accelerator catalog),
-        CloudStorageVolume→disk, CloudInterconnect(InfiniBand)→IB-enabled
-        placement group (GPU Cluster), CloudSharedFilesystem→Nebius native
-        shared filesystem (attach-only in v1).
+        Realises the neutral resource model on Nebius: CloudNetwork→VPC
+        (network + private pool), CloudSubnet→subnet,
+        CloudSecurityGroup→security group + SecurityRule resources (attached
+        to instance network interfaces, MYT-227), CloudKeyPair→client-held
+        SSH key written into cloud-init, CloudInstance→VM (GPU SKU via the
+        accelerator catalog), CloudStorageVolume→disk,
+        CloudInterconnect(InfiniBand)→GPU Cluster,
+        CloudSharedFilesystem→existing Nebius filesystem attached to
+        instances (attach-only in v1).
 
         All API calls go through the :class:`NebiusClient` from
         ``codecraftai-interop-nebius``; every lifecycle method accepts an
@@ -202,14 +200,11 @@ class NebiusCloudProvisioner(CloudProvisioner):
                           "interop client; CloudObjectBucket is rejected."),
             })
 
-        # Shared filesystems are attach-only — existing_id required.
-        for sfs in spec.shared_filesystems:
-            if sfs.existing_id is None or len(sfs.existing_id) == 0:
-                errors.append({
-                    "resource": sfs.name,
-                    "error": ("Nebius shared FS is attach-only in v1; set "
-                              "existing_id."),
-                })
+        # What the public Nebius API cannot express: security rules (port
+        # ranges, CIDR counts, protocols), instance security groups,
+        # shared-filesystem mounts (attach-only: existing_id required) and
+        # SSH keys with user data.  apply runs the same checks.
+        errors.extend(preflight_problems(spec=spec))
 
         # Subnet containment.
         for subnet in spec.subnets:
@@ -275,11 +270,6 @@ class NebiusCloudProvisioner(CloudProvisioner):
                     "resource": instance.name,
                     "error": ("Instance references unknown key pair: "
                               "{}.").format(instance.keypair),
-                })
-            if len(instance.security_groups or []) > 0:
-                errors.append({
-                    "resource": instance.name,
-                    "error": _INSTANCE_SG_UNSUPPORTED,
                 })
         for vol in spec.volumes:
             if vol.attached_to is not None and \
@@ -382,9 +372,10 @@ class NebiusCloudProvisioner(CloudProvisioner):
         """
             Apply the spec idempotently.
 
-            Stage order: VPC → Subnet → Security Group → SSH keys → GPU
-            Cluster → Instances → Disks → File-storage attach.  Re-applying
-            an already-applied spec makes no mutating create calls.
+            Stage order: image lookup → VPC → Subnet → Security Group (and
+            rules) → SSH keys → GPU Cluster → Instances (interface security
+            groups) → Disks → shared-filesystem attach.  Re-applying an
+            already-applied spec makes no mutating create calls.
 
             :param aspects: Aspects.
 
@@ -402,6 +393,31 @@ class NebiusCloudProvisioner(CloudProvisioner):
                                     default=False)
         plan = self._plan_builder.plan(spec=spec, run_id=run_id,
                                        aspects=aspects)
+        # An existing VM that lacks a shared filesystem must be stopped to
+        # get it (Nebius attaches filesystems only to stopped VMs).  That is
+        # never done silently: without the explicit opt-in apply refuses
+        # before changing anything (the client's stop_if_running defaults
+        # to off for the same reason).
+        restarts = [action for action in plan.actions
+                    if ATTACH_FILESYSTEMS_KEY in (action.diff or {})]
+        if len(restarts) > 0 and \
+                getattr(spec, "stop_vms_to_attach_filesystems", False) \
+                is not True:
+            err_msg_lines = [
+                "Existing Nebius VMs lack shared filesystems the spec "
+                "mounts; attaching them stops and restarts each VM."
+            ]
+            for action in restarts:
+                err_msg_lines.append("    {}: {}".format(
+                    action.resource_name,
+                    ", ".join(action.diff[ATTACH_FILESYSTEMS_KEY])))
+            err_msg_lines.append(
+                "Set NebiusSpec.stop_vms_to_attach_filesystems=True (and "
+                "aspects.confirm=True) to allow the restart, or recreate the "
+                "VMs.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise NebiusValidationError(err_msg)
+
         destructive_intents = (PlannedActionIntent.UPDATE.value,
                                PlannedActionIntent.DELETE.value)
         has_destructive = False
@@ -416,13 +432,14 @@ class NebiusCloudProvisioner(CloudProvisioner):
             raise ConfirmationRequiredError(err_msg)
 
         # Refuse before anything is created (apply may run without
-        # validate): the groups could not be attached to the VMs.
-        sg_instances = [inst.name for inst in spec.instances
-                        if len(inst.security_groups or []) > 0]
-        if len(sg_instances) > 0:
-            err_msg_lines = [_INSTANCE_SG_UNSUPPORTED]
-            err_msg_lines.append("INSTANCES: {}".format(
-                ", ".join(sg_instances)))
+        # validate): the client would reject these mid-apply.
+        problems = preflight_problems(spec=spec)
+        if len(problems) > 0:
+            err_msg_lines = ["NebiusCloudProvisioner.apply refused the spec "
+                             "before creating anything."]
+            for entry in problems:
+                err_msg_lines.append("    {}: {}".format(
+                    entry["resource"], entry["error"]))
             err_msg = os.linesep.join(err_msg_lines)
             raise NebiusValidationError(err_msg)
 
@@ -436,6 +453,14 @@ class NebiusCloudProvisioner(CloudProvisioner):
                                      vpn_control_plane=self._vpn_control_plane,
                                      aspects=aspects)
 
+        # Boot images and attach-only filesystems are read before anything
+        # is created, so an unknown family or filesystem id fails without
+        # leaving resources behind.
+        images = self._apply_stages.resolve_images(spec=spec,
+                                                   aspects=aspects)
+        filesystems = self._apply_stages.resolve_filesystems(
+            spec=spec, aspects=aspects)
+
         network_state = self._apply_stages.apply_network_and_security(
             spec=spec, run_id=run_id, aspects=aspects,
         )
@@ -445,16 +470,14 @@ class NebiusCloudProvisioner(CloudProvisioner):
         compute_state = self._apply_stages.apply_instances_and_disks(
             spec=spec, run_id=run_id, network_state=network_state,
             authkey_for=lambda name: authkeys.get(name, ""),
-            aspects=aspects,
+            aspects=aspects, images=images, filesystems=filesystems,
         )
         created.extend(compute_state["created"])
         skipped.extend(compute_state["skipped"])
 
-        # The storage stage needs the subnet-id map for mount targets.
-        compute_state["subnet"] = network_state["subnet"]
         storage_state = self._apply_stages.apply_storage_and_dns(
             spec=spec, run_id=run_id, compute_state=compute_state,
-            aspects=aspects,
+            aspects=aspects, filesystems=filesystems,
         )
         created.extend(storage_state["created"])
         skipped.extend(storage_state["skipped"])

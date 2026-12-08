@@ -15,6 +15,9 @@ __credits__ = []
 from typing import Any, Dict, List, Optional
 
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
+from ccai.provisioning.venues.nebius.nebiusownership import (
+    client_aspects, require_run_owned
+)
 from ccai.provisioning.venues.nebius.nebiusspec import NebiusSpec
 
 
@@ -98,6 +101,12 @@ class NebiusGpuCluster:
             Ensure a GPU Cluster exists for every interconnect group and
             return a mapping from group key to the Nebius placement-group id.
 
+            Nebius placement groups are GPU clusters
+            (``nebius.compute.v1.GpuCluster``); the cluster is created with
+            ``NebiusSpec.infiniband_fabric`` when set.  ``create`` returns a
+            same-named cluster that already exists; one without this run's
+            label is refused (D42 P2).
+
             :param spec: The NebiusSpec.
             :param run_id: The provisioning run identifier.
             :param aspects: Aspects.
@@ -109,6 +118,8 @@ class NebiusGpuCluster:
             NebiusPlacementGroupSpec
         )
 
+        rest_aspects = client_aspects(aspects=aspects)
+        fabric = getattr(spec, "infiniband_fabric", None)
         groups = self.grouped_instances(spec=spec)
         out: Dict[str, str] = {}
         for group_key, members in groups.items():
@@ -120,10 +131,12 @@ class NebiusGpuCluster:
             pg_spec = NebiusPlacementGroupSpec(
                 parent_id=spec.parent_id, name=cluster_name,
                 interconnect="infiniband", labels=labels,
+                infiniband_fabric=fabric,
             )
-            placement_group = self._client.placement_groups.create(
-                spec=pg_spec, aspects=aspects,
-            )
+            placement_group = require_run_owned(
+                record=self._client.placement_groups.create(
+                    spec=pg_spec, aspects=rest_aspects),
+                run_id=run_id, kind="placement_group")
             out[group_key] = placement_group.id
         rtnval = out
         return rtnval
