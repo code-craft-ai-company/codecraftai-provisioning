@@ -43,6 +43,7 @@ from ccai.provisioning.venues.proxmox.pveinventory import PveInventory
 from ccai.provisioning.venues.proxmox.pveplanbuilder import PvePlanBuilder
 from ccai.provisioning.venues.proxmox.pveresolver import PveResolver
 from ccai.provisioning.venues.proxmox.proxmoxspec import ProxmoxSpec
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 
 from ccai.credentials.proxmoxapitokencredential import (
     ProxmoxApiTokenCredential
@@ -179,6 +180,12 @@ class ProxmoxCloudProvisioner(CloudProvisioner):
                                    warnings=warnings)
         self._validate_instances(spec=spec, errors=errors)
         self._validate_security_groups(spec=spec, errors=errors)
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='proxmox'))
 
         if len(errors) > 0:
             err_msg_lines = [

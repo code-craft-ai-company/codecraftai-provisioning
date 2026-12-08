@@ -38,6 +38,7 @@ from ccai.provisioning.model.cloud.acceleratornotofferederror import (
 )
 
 from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkeys
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 from ccai.provisioning.venues.nebius.nebiusapplystages import (
     NebiusApplyStages
 )
@@ -329,6 +330,12 @@ class NebiusCloudProvisioner(CloudProvisioner):
                                           ic_kind, platform
                                       ),
                         })
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='nebius'))
 
         if len(errors) > 0:
             err_msg_lines = ["NebiusCloudProvisioner.validate found errors."]

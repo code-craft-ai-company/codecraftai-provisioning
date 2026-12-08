@@ -43,6 +43,7 @@ from ccai.provisioning.venues.vsphere.vspherevenueconfig import (
     VSphereVenueConfig
 )
 from ccai.provisioning.venues.vsphere.vsresolver import VsResolver
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 
 
 _UNSUPPORTED_FS_KINDS = frozenset({"LUSTRE", "WEKA", "VAST", "GPFS",
@@ -241,6 +242,12 @@ class VSphereCloudProvisioner(CloudProvisioner):
                     "resource": instance.name,
                     "error": str(xcpt).splitlines()[0],
                 })
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='vsphere'))
 
         if len(errors) > 0:
             err_msg_lines = ["VSphereCloudProvisioner.validate found errors."]

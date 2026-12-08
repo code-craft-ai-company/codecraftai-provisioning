@@ -40,6 +40,7 @@ from ccai.provisioning.model.cloud.acceleratornotofferederror import (
     AcceleratorNotOfferedOnVenueError
 )
 from ccai.provisioning.venues.vpnauthkeys import mint_vpn_authkey
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 from ccai.provisioning.venues.vpncleanup import delete_vpn_device
 
 from ccai.provisioning.venues.oracle.ocierrors import (
@@ -437,6 +438,12 @@ class OracleCloudProvisioner(CloudProvisioner):
                         xcpt
                     ),
                 })
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='oracle'))
 
         if len(errors) > 0:
             err_msg_lines = ["OracleCloudProvisioner.validate found errors."]

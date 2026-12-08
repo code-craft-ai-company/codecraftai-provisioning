@@ -31,6 +31,7 @@ from ccai.provisioning.cloudinit.vpncloudinitrenderer import (
 )
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
 from ccai.provisioning.venues.vsphere.vserrors import VsValidationError
+from ccai.provisioning.model.vpn.twingatejoin import TwingateConnectorKey
 
 
 class VsGuestCustomization:
@@ -314,6 +315,9 @@ class VsGuestCustomRenderer:
             rendered_hostname = instance.vpn_join.hostname_template.replace(
                 "{instance_name}", instance.name
             )
+            if isinstance(authkey, TwingateConnectorKey):
+                # D80: the connector name, rendered with the run id.
+                rendered_hostname = authkey.connector_name
             effective_authkey = authkey if authkey is not None else ""
             payload = render_vsphere_guest_customization(
                 spec=instance.vpn_join,

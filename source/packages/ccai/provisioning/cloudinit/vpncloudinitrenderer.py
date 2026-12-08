@@ -29,6 +29,23 @@ from ccai.provisioning.cloudinit.secretquoting import (
 from ccai.provisioning.model.cloud.imagefamily import (
     ImageFamily, normalize_family
 )
+from ccai.provisioning.model.vpn.twingatejoin import TwingateConnectorKey
+
+
+#: Twingate's connector setup script for Linux hosts.  It installs the
+#: ``twingate-connector`` package from packages.twingate.com (apt or dnf),
+#: writes ``/etc/twingate/connector.conf`` from ``TWINGATE_NETWORK`` /
+#: ``TWINGATE_ACCESS_TOKEN`` / ``TWINGATE_REFRESH_TOKEN`` in its environment
+#: (mode 0600) and runs ``systemctl enable --now twingate-connector``; it
+#: refuses to run when ``connector.conf`` already exists.  (Script as served
+#: on 2026-12-07, sha256 61f073e2...0902cbe0; the file format and service name
+#: are documented at https://www.twingate.com/docs/connectors-on-linux.)
+TWINGATE_SETUP_SCRIPT_URL = "https://binaries.twingate.com/connector/setup.sh"
+
+#: Where cloud-init writes the connector settings, and where the bring-up
+#: script parks them while the setup script runs.
+TWINGATE_CONNECTOR_CONF = "/etc/twingate/connector.conf"
+TWINGATE_STAGED_CONF = "/etc/twingate/connector.conf.ccai-staged"
 
 
 # The family vocabulary is owned by ``ImageFamily``; venues hand the
@@ -87,32 +104,23 @@ def _install_command_for(*, image_family: str, provider: str) -> List[Any]:
     """
         Return the cloud-init runcmd entry that installs the daemon.
 
+        Only Tailscale has a separate install entry: the Twingate setup script
+        must run after the connector settings are staged, so it runs inside
+        the Twingate bring-up script (:func:`_build_twingate_bringup`).
+
         :param image_family: One of the supported Linux families.
-        :param provider: tailscale or twingate.
+        :param provider: tailscale.
 
         :returns: A runcmd list entry.
+
+        :raises: CloudInitRendererError for any other provider.
     """
-    if provider == "tailscale":
-        rtnval = ["sh", "-c",
-                  "curl -fsSL https://tailscale.com/install.sh | sh"]
-        return rtnval
-
-    family = _validate_image_family(image_family=image_family)
-    if family in (ImageFamily.UBUNTU, ImageFamily.DEBIAN):
-        cmd = (
-            "curl -fsSL "
-            "https://binaries.twingate.com/connector/setup.sh "
-            "| bash"
-        )
-        rtnval = ["sh", "-c", cmd]
-        return rtnval
-
-    cmd = (
-        "curl -fsSL "
-        "https://binaries.twingate.com/connector/setup.sh "
-        "| bash"
-    )
-    rtnval = ["sh", "-c", cmd]
+    _validate_image_family(image_family=image_family)
+    if provider != "tailscale":
+        err_msg = "No separate install command for provider {!r}.".format(
+            provider)
+        raise CloudInitRendererError(err_msg)
+    rtnval = ["sh", "-c", "curl -fsSL https://tailscale.com/install.sh | sh"]
     return rtnval
 
 
@@ -165,31 +173,82 @@ def _build_tailscale_bringup(*, rendered_hostname: str,
     return rtnval
 
 
-def _build_twingate_bringup(*, advertise_routes: List[str]) -> str:
+def _build_twingate_bringup() -> str:
     """
         Build the Twingate connector bring-up script.
 
-        The connector service reads its settings from
-        ``/etc/twingate/connector.conf`` (written by cloud-init); nothing is
-        passed through the environment, which a systemd unit would not
-        inherit anyway (MYT-588).
-
-        :param advertise_routes: Optional advertised CIDRs (informational).
+        cloud-init writes the connector settings to ``connector.conf``
+        (root-only).  Twingate's setup script refuses to run when that file
+        exists and writes it itself from its environment, so the bring-up
+        script moves the file aside, reads the three documented settings into
+        the environment of the setup script only (each line split on the
+        first ``=``, never evaluated by the shell, never on a command line),
+        runs the setup script (which installs the package, writes
+        ``connector.conf`` 0600 and enables and starts
+        ``twingate-connector``) and deletes the staged copy.  The script never
+        echoes a setting and does not trace (``set -x``), so the tokens do not
+        reach cloud-init's output log.  When the setup fails the staged file
+        stays (root-only) for a retry.
 
         :returns: The shell script body.
     """
+    staged = quote_for_shell(value=TWINGATE_STAGED_CONF)
+    conf = quote_for_shell(value=TWINGATE_CONNECTOR_CONF)
+    url = quote_for_shell(value=TWINGATE_SETUP_SCRIPT_URL)
     lines: List[str] = []
     lines.append("#!/bin/bash")
     lines.append("set -euo pipefail")
-    lines.append("systemctl enable twingate-connector")
-    lines.append("systemctl restart twingate-connector")
-    for cidr in advertise_routes:
-        quoted = quote_for_shell(value=cidr)
-        lines.append("echo route={} >> /etc/twingate/routes.list".format(
-            quoted
-        ))
+    lines.append("umask 077")
+    lines.append("if [ -f {conf} ]; then mv -f {conf} {staged}; fi".format(
+        conf=conf, staged=staged))
+    lines.append("while IFS= read -r line || [ -n \"$line\" ]; do")
+    lines.append("    key=\"${line%%=*}\"")
+    lines.append("    value=\"${line#*=}\"")
+    lines.append("    case \"$key\" in")
+    lines.append("        TWINGATE_NETWORK|TWINGATE_ACCESS_TOKEN|TWINGATE_REFRESH_TOKEN)")
+    lines.append("            export \"$key=$value\" ;;")
+    lines.append("    esac")
+    lines.append("done < {staged}".format(staged=staged))
+    lines.append("curl -fsSL {url} | bash".format(url=url))
+    lines.append("unset TWINGATE_NETWORK TWINGATE_ACCESS_TOKEN "
+                 "TWINGATE_REFRESH_TOKEN")
+    lines.append("rm -f {staged}".format(staged=staged))
+    lines.append("systemctl enable --now twingate-connector")
     rtnval = "\n".join(lines) + "\n"
     return rtnval
+
+
+def _resolve_twingate_connector(*, authkey: Optional[str],
+                                twingate_connector: Optional[TwingateConnectorSettings]
+                                ) -> TwingateConnectorSettings:
+    """
+        The connector settings of a Twingate join: given directly, or from
+        the :class:`TwingateConnectorKey` that ``mint_vpn_authkey`` returned
+        (resolving it creates the connector and generates its tokens, D80).
+
+        :param authkey: What the venue minted for the instance.
+        :param twingate_connector: Settings given directly, or None.
+
+        :returns: The settings.
+
+        :raises: CloudInitRendererError when neither is available.
+    """
+    if twingate_connector is not None:
+        rtnval = twingate_connector
+        return rtnval
+
+    if isinstance(authkey, TwingateConnectorKey):
+        tokens = authkey.resolve_twingate_connector()
+        rtnval = TwingateConnectorSettings(network=tokens.network,
+                                           access_token=tokens.access_token,
+                                           refresh_token=tokens.refresh_token)
+        return rtnval
+
+    raise CloudInitRendererError(
+        "A Twingate join needs TwingateConnectorSettings (network, access "
+        "token, refresh token) or the connector key mint_vpn_authkey returns "
+        "for it."
+    )
 
 
 def render_cloud_init(*, spec: VPNJoinSpec, authkey: Optional[str],
@@ -201,11 +260,13 @@ def render_cloud_init(*, spec: VPNJoinSpec, authkey: Optional[str],
         Render the cloud-init YAML fragment for the given VPN join spec.
 
         :param spec: The VPNJoinSpec.
-        :param authkey: Minted auth key (Tailscale; unused for Twingate).
+        :param authkey: Minted auth key (Tailscale), or the
+                        :class:`TwingateConnectorKey` of a Twingate join.
         :param rendered_hostname: Hostname computed from the host template.
         :param image_family: Image family (ubuntu, debian, rhel, ...).
-        :param twingate_connector: The connector settings, required for a
-                                   Twingate join.
+        :param twingate_connector: The connector settings of a Twingate join
+                                   (when not given, they come from the
+                                   connector key in ``authkey``).
 
         :returns: A dict suitable for ``yaml.safe_dump``.
         :raises: CloudInitRendererError
@@ -243,27 +304,23 @@ def render_cloud_init(*, spec: VPNJoinSpec, authkey: Optional[str],
                                            provider="tailscale"))
         runcmd.append(["/etc/tailscale/bringup.sh"])
     elif spec.provider == "twingate":
-        if twingate_connector is None:
-            raise CloudInitRendererError(
-                "A Twingate join needs TwingateConnectorSettings (network, "
-                "access token, refresh token); connector tokens are never "
-                "minted."
-            )
+        settings = _resolve_twingate_connector(
+            authkey=authkey, twingate_connector=twingate_connector)
+        # Validated before anything is written; the bring-up script then
+        # stages this file for Twingate's setup script.
+        connector_conf = settings.render_connector_conf()
         write_files.append({
-            "path": "/etc/twingate/connector.conf",
+            "path": TWINGATE_CONNECTOR_CONF,
             "owner": "root:root",
             "permissions": "0400",
-            "content": twingate_connector.render_connector_conf(),
+            "content": connector_conf,
         })
-        bringup = _build_twingate_bringup(advertise_routes=advertise_routes)
         write_files.append({
             "path": "/etc/twingate/bringup.sh",
             "owner": "root:root",
             "permissions": "0700",
-            "content": bringup,
+            "content": _build_twingate_bringup(),
         })
-        runcmd.append(_install_command_for(image_family=image_family,
-                                           provider="twingate"))
         runcmd.append(["/etc/twingate/bringup.sh"])
     else:
         err_msg = "Unsupported VPN provider: {!r}".format(spec.provider)

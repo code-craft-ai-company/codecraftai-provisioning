@@ -22,6 +22,10 @@ __credits__ = []
 from typing import Any, Dict, Iterable, List
 
 from ccai.provisioning.model.cloud.preemptionpolicy import PreemptionPolicy
+from ccai.provisioning.model.vpn.twingatejoin import (
+    is_twingate_join, twingate_join_error_text, twingate_join_problems,
+    twingate_run_problems
+)
 
 
 def unsupported_feature_error(*, resource: str, venue_name: str,
@@ -93,13 +97,16 @@ def preemption_policy_errors(*, provisioner: Any, instances: Iterable[Any],
 def vpn_join_errors(*, instances: Iterable[Any],
                     venue_name: str) -> List[Dict[str, str]]:
     """
-        Reject VPN joins the venue cannot bootstrap (D42 MYT-076/588).
+        Report the VPN joins the venue cannot bootstrap.
 
-        A Twingate connector is never minted: it needs the Twingate network
-        name and a credential reference for its connector tokens (access and
-        refresh token) on the join spec.  ``VPNJoinSpec`` does not carry those
-        fields yet, so every Twingate join fails validation until it does
-        (upstream follow-up).
+        A Twingate join (D80) is provisioned by the run: the Remote Network
+        named by ``vpn_join.network`` is created when missing, a connector
+        named from ``vpn_join.hostname_template`` is created in it and its
+        tokens are generated for the instance's cloud-init.  This check
+        reports, in one record per instance, every join field that makes
+        that impossible (see
+        :func:`ccai.provisioning.model.vpn.twingatejoin.twingate_join_problems`),
+        and one record per connector name two instances would share.
 
         :param instances: The CloudInstance objects of the venue spec.
         :param venue_name: Venue (provider) name, for the message.
@@ -107,18 +114,21 @@ def vpn_join_errors(*, instances: Iterable[Any],
         :returns: Error records (empty when every join can be honoured).
     """
     rtnval: List[Dict[str, str]] = []
+    instances = list(instances or [])
     for instance in instances:
-        vpn_join = getattr(instance, "vpn_join", None)
-        if vpn_join is None or vpn_join.provider != "twingate":
+        if not is_twingate_join(instance=instance):
             continue
-        rtnval.append(unsupported_feature_error(
-            resource=getattr(instance, "name", "<unnamed>"),
-            venue_name=venue_name,
-            feature="A Twingate vpn_join",
-            hint="Twingate connector tokens are never minted; the join spec "
-                 "must name the Twingate network and the credential holding "
-                 "the connector tokens, which VPNJoinSpec cannot carry yet.",
-        ))
+        problems = twingate_join_problems(instance=instance)
+        if len(problems) == 0:
+            continue
+        text = "{} (venue {}).".format(
+            twingate_join_error_text(problems=problems).rstrip("."), venue_name)
+        rtnval.append({"resource": getattr(instance, "name", "<unnamed>"),
+                       "error": text})
+    for record in twingate_run_problems(instances=instances):
+        rtnval.append({"resource": record["resource"],
+                       "error": "{} (venue {}).".format(
+                           record["error"].rstrip("."), venue_name)})
     return rtnval
 
 

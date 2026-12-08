@@ -57,6 +57,9 @@ from ccai.provisioning.aspects.provisioningaspects import (
 from ccai.provisioning.cloudinit.bootstrapsecrets import (
     BootstrapSecrets, bind_bootstrap_secrets
 )
+from ccai.provisioning.model.vpn.twingatejoin import (
+    CONTROL_PLANE_RESOURCE_KINDS
+)
 from ccai.provisioning.model.pythonenv.indexcredentialresolver import (
     collect_bootstrap_secrets
 )
@@ -376,6 +379,9 @@ class ProvisioningEngine:
                 runid=self._runid, venues=self._registry.names(),
                 lock_timeout_seconds=aspects.lock_timeout_seconds,
             )
+            # A re-apply of a saved run: rebuild what its VPN joins created
+            # (D80) before this apply overwrites result.yaml.
+            self._restore_vpn_joins_from_state(aspects=aspects)
 
         # D42 P3 / MYT-399: whatever happens in the stages, the state reached
         # so far is persisted and the run is marked APPLIED or FAILED.  No
@@ -399,6 +405,8 @@ class ProvisioningEngine:
             succeeded = True
         finally:
             if self._state_store is not None:
+                if not succeeded:
+                    self._record_vpn_join_resources(aspects=aspects)
                 self._persist_state()
                 status = RunStatus.APPLIED if succeeded else RunStatus.FAILED
                 self._state_store.mark_finished(
@@ -449,6 +457,11 @@ class ProvisioningEngine:
             )
 
         self._seed_runid(aspects=aspects)
+
+        # A destroy in a fresh process: rebuild what the run's VPN joins
+        # created (Twingate connectors, run-created Remote Networks) from the
+        # saved apply result, so they are deleted too (D80).
+        self._restore_vpn_joins_from_state(aspects=aspects)
 
         # D42 P3: every venue is swept even when an earlier one fails; the
         # failures are raised together and the run is NOT marked destroyed.
@@ -563,10 +576,78 @@ class ProvisioningEngine:
             :param aspects: ProvisioningAspects.
         """
         self._log_stage(stage=PipelineStage.BOOTSTRAP_VPN, event="enter")
-        # No-op in the engine itself.  Venue subclasses inject cloud-init at
-        # create time via the cloudinit renderer; this hook is here so
-        # subclasses or callers may extend.
+        # Venues inject cloud-init at create time via the cloudinit renderer.
+        # What their VPN joins created in a control plane (Twingate
+        # connectors, D80) is recorded here in the venue's apply result, so
+        # the persisted state names it.
+        for venue_name, provisioner in self._registry.items():
+            reconcile = getattr(provisioner, "reconcile_vpn_joins", None)
+            if reconcile is None or not callable(reconcile):
+                continue
+            for step, error in reconcile(aspects=aspects):
+                # The record stays in the result; destroy retries it.
+                logger.warning("venue=%s: could not remove a VPN join object "
+                                "no longer in the spec: %s: %s: %s", venue_name,
+                                step, type(error).__name__, error)
+        self._record_vpn_join_resources(aspects=aspects)
         self._log_stage(stage=PipelineStage.BOOTSTRAP_VPN, event="exit")
+        return
+
+    def _restore_vpn_joins_from_state(self, *,
+                                      aspects: ProvisioningAspects) -> None:
+        """
+            Hand each venue the ``vpn_connector`` / ``vpn_remote_network``
+            entries the run's saved ``result.yaml`` holds (D80).  Nothing
+            happens without a state store or a saved result.
+
+            :param aspects: ProvisioningAspects (``runid`` set).
+        """
+        if self._state_store is None or aspects.runid is None:
+            return
+        result_path = self._state_store.run_dir(runid=aspects.runid) / "result.yaml"
+        if not result_path.exists():
+            return
+        state = self._state_store.load_run(runid=aspects.runid)
+        saved = state.results or {}
+        for venue_name, provisioner in self._registry.items():
+            restore = getattr(provisioner, "restore_vpn_join_resources", None)
+            if restore is None or not callable(restore):
+                continue
+            venue_result = saved.get(venue_name, None)
+            if isinstance(venue_result, dict):
+                created = venue_result.get("created", None)
+            else:
+                created = getattr(venue_result, "created", None)
+            if created is None or len(created) == 0:
+                continue
+            restore(entries=list(created), aspects=aspects)
+        return
+
+    def _record_vpn_join_resources(self, *,
+                                   aspects: ProvisioningAspects) -> None:
+        """
+            Add what the venues' VPN joins created in a control plane
+            (Twingate connectors and run-created Remote Networks, D80) to the
+            venue results, once each.  Also called when apply fails, so the
+            persisted state names connectors created before the failure.
+            It reads the in-memory join ledger only (no control-plane call),
+            so it cannot mask the apply's own exception.
+
+            :param aspects: ProvisioningAspects.
+        """
+        for venue_name, provisioner in self._registry.items():
+            collect = getattr(provisioner, "vpn_join_resources", None)
+            if collect is None or not callable(collect):
+                continue
+            prior = self._results.get(venue_name, None)
+            known = set()
+            if prior is not None:
+                known = {(r.kind, r.venue_id) for r in prior.created}
+            entries = [entry for entry in collect(aspects=aspects)
+                       if (entry.kind, entry.venue_id) not in known]
+            if len(entries) > 0:
+                self._merge_result(venue=venue_name,
+                                   partial=ProvisioningResult(created=entries))
         return
 
     def _stage_verify(self, *, aspects: ProvisioningAspects) -> None:
@@ -590,6 +671,10 @@ class ProvisioningEngine:
             verifiable = provisioner.inventory_kinds()
             for created in result.created:
                 if created.name in inv:
+                    continue
+                # Control-plane objects (Twingate connectors) are not venue
+                # resources; no venue inventory lists them.
+                if created.kind in CONTROL_PLANE_RESOURCE_KINDS:
                     continue
                 if verifiable is not None and created.kind not in verifiable:
                     continue
