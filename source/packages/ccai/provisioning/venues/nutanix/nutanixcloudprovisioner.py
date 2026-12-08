@@ -43,6 +43,7 @@ from ccai.provisioning.venues.nutanix.ntxerrors import (
 from ccai.provisioning.venues.nutanix.ntxinventory import NtxInventory
 from ccai.provisioning.venues.nutanix.ntxplanbuilder import NtxPlanBuilder
 from ccai.provisioning.venues.nutanix.ntxresolver import NtxResolver
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 
 
 class NutanixCloudProvisioner(CloudProvisioner):
@@ -154,6 +155,12 @@ class NutanixCloudProvisioner(CloudProvisioner):
                                          warnings=warnings)
         self._validate_instances(spec=spec, errors=errors)
         self._validate_security_groups(spec=spec, errors=errors)
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='nutanix'))
 
         if len(errors) > 0:
             err_msg_lines = [

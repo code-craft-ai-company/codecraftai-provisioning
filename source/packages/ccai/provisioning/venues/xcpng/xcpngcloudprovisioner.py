@@ -46,6 +46,7 @@ from ccai.provisioning.venues.xcpng.xeninventory import XenInventory
 from ccai.provisioning.venues.xcpng.xenplanbuilder import XenPlanBuilder
 from ccai.provisioning.venues.xcpng.xenresolver import XenResolver
 from ccai.provisioning.venues.xcpng.xcpngspec import XcpngSpec
+from ccai.provisioning.venues.venuevalidation import vpn_join_errors
 
 
 # HPC interconnect kinds XCP-ng cannot realise; only NONE / unset is
@@ -155,6 +156,12 @@ class XcpngCloudProvisioner(CloudProvisioner):
         self._validate_warned_kinds(spec=spec, warnings=warnings)
         self._validate_instances(spec=spec, errors=errors,
                                  warnings=warnings)
+
+        # D80: Twingate joins are checked here (network, connector name
+        # template, unique names, supported images), before apply creates
+        # anything in the Twingate control plane.
+        errors.extend(vpn_join_errors(instances=list(spec.instances or []),
+                                      venue_name='xcpng'))
 
         if len(errors) > 0:
             err_msg_lines = [

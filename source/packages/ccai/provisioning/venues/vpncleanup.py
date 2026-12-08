@@ -19,6 +19,10 @@ from typing import Any, List
 from ccai.errors.exceptions import SemanticError
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
 
+from ccai.provisioning.model.vpn.twingatejoin import (
+    delete_twingate_connectors_by_name, is_twingate_control_plane
+)
+
 
 logger = logging.getLogger(__name__)
 
@@ -84,12 +88,18 @@ def deregister_devices_by_hostname(*, vpn_control_plane: Any,
         a :class:`SemanticError` / :class:`SchemaSemanticError` is never
         caught.
 
+        A Twingate control plane has no devices for a joined host: the host
+        runs a Twingate Connector named from its join hostname (D80), so the
+        connectors carrying these names are deleted instead.  (The base
+        ``CloudProvisioner.destroy`` also removes the run's connectors; a
+        connector already gone is fine.)
+
         :param vpn_control_plane: The ``IVPNControlPlane`` implementation, or
             ``None``.
         :param hostnames: The expected join hostnames of this run's devices.
         :param aspects: Behaviour control propagated into the calls.
 
-        :returns: The list of de-registered device ids.
+        :returns: The list of de-registered device (or connector) ids.
 
         :raises: SemanticError, SchemaSemanticError
     """
@@ -97,6 +107,12 @@ def deregister_devices_by_hostname(*, vpn_control_plane: Any,
     if vpn_control_plane is None:
         return deleted
     if hostnames is None or len(hostnames) == 0:
+        return deleted
+
+    if is_twingate_control_plane(vpn_control_plane=vpn_control_plane):
+        deleted = delete_twingate_connectors_by_name(
+            vpn_control_plane=vpn_control_plane, names=hostnames,
+            aspects=aspects)
         return deleted
 
     wanted = set(hostnames)

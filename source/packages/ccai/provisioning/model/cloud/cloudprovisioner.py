@@ -11,8 +11,11 @@ __copyright__ = "Copyright 2026, Code Craft AI LLC"
 __credits__ = []
 
 
+import logging
+import os
+
 from abc import ABC, abstractmethod
-from typing import Any, Dict, FrozenSet, List, Optional
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Tuple
 
 from ccai.interfaces.schemasemanticerror import SchemaSemanticError
 from ccai.provisioning.model.cloud.cloudvenue import CloudVenue
@@ -28,6 +31,16 @@ from ccai.provisioning.model.cloud.provisioningresult import (
     ProvisioningResult
 )
 from ccai.provisioning.model.cloud.validationresult import ValidationResult
+from ccai.provisioning.model.vpn.twingatejoin import (
+    destroy_twingate_joins, is_twingate_join, reconcile_twingate_joins,
+    restore_twingate_ledger, twingate_join_resources, twingate_ledger
+)
+from ccai.provisioning.provisioningdestroyerror import (
+    ProvisioningDestroyError
+)
+
+
+_logger = logging.getLogger(__name__)
 
 
 # Dependency-order weights for kinds.  Lower numbers run first (apply); the
@@ -207,8 +220,151 @@ class CloudProvisioner(ABC):
             )
             raise SchemaSemanticError(err_msg)
 
-        self._destroy_impl(aspects=aspects)
+        # The venue teardown first (the hosts go away), then the Twingate
+        # connectors of the run (D80).  The connector cleanup runs whatever
+        # the venue teardown raised: a ProvisioningDestroyError is merged
+        # with the cleanup failures below; any other error (including
+        # ConfigurationError / SemanticError, which are never caught here)
+        # propagates unchanged once the cleanup has been attempted.
+        venue_error: Optional[ProvisioningDestroyError] = None
+        venue_done = False
+        try:
+            try:
+                self._destroy_impl(aspects=aspects)
+            except ProvisioningDestroyError as xcpt:
+                venue_error = xcpt
+            venue_done = True
+        finally:
+            if not venue_done:
+                left = self._destroy_vpn_connectors(aspects=aspects)
+                for step, error in left:
+                    _logger.warning("Twingate cleanup after a failed venue "
+                                    "destroy left %s: %s: %s", step,
+                                    type(error).__name__, error)
+
+        vpn_failures = self._destroy_vpn_connectors(aspects=aspects)
+        if venue_error is not None and len(vpn_failures) == 0:
+            raise venue_error
+        if len(vpn_failures) > 0:
+            failures = list(vpn_failures)
+            if venue_error is not None:
+                failures = list(venue_error.failures) + failures
+            err_msg_lines = ["Destroy left resources behind; every step was "
+                             "attempted."]
+            err_msg_lines.append("VENUE: {}".format(self._venue.name))
+            err_msg_lines.append("FAILURES:")
+            for step, error in failures:
+                err_msg_lines.append("    {}: {}: {}".format(
+                    step, type(error).__name__, error))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise ProvisioningDestroyError(err_msg, failures=failures)
         return
+
+    def vpn_join_resources(self, *, aspects: Any) -> List[ProvisionedResource]:
+        """
+            The control-plane objects this run's apply created for its VPN
+            joins (Twingate connectors, and Remote Networks the run created),
+            as apply-result entries (D80).  The engine adds them to the venue's
+            apply result; they carry ids, never secrets.
+
+            :param aspects: Aspects carrying the run id.
+
+            :returns: The entries (empty without a Twingate join).
+        """
+        rtnval: List[ProvisionedResource] = []
+        control_plane = getattr(self, "_vpn_control_plane", None)
+        run_id = self._aspect_attr(aspects=aspects, name="runid", default=None)
+        if control_plane is None or run_id is None:
+            return rtnval
+        rtnval = twingate_join_resources(vpn_control_plane=control_plane,
+                                         run_id=str(run_id))
+        return rtnval
+
+    def restore_vpn_join_resources(self, *, entries: List[Any],
+                                   aspects: Any) -> int:
+        """
+            Rebuild the run's Twingate record from saved apply-result entries
+            (``vpn_connector`` / ``vpn_remote_network`` in ``result.yaml``),
+            so a destroy or re-apply in a fresh process deletes the right
+            connectors and the Remote Networks the run created (D80).
+
+            :param entries: The venue's saved ``created`` entries (dicts or
+                            ProvisionedResource); other kinds are ignored.
+            :param aspects: Aspects carrying the run id.
+
+            :returns: The number of records restored.
+        """
+        rtnval = 0
+        control_plane = getattr(self, "_vpn_control_plane", None)
+        run_id = self._aspect_attr(aspects=aspects, name="runid", default=None)
+        if control_plane is None or run_id is None or len(str(run_id)) == 0:
+            return rtnval
+        rtnval = restore_twingate_ledger(vpn_control_plane=control_plane,
+                                         run_id=str(run_id), entries=entries)
+        return rtnval
+
+    def reconcile_vpn_joins(self, *, aspects: Any) -> List[Tuple[str, BaseException]]:
+        """
+            After a re-apply: delete this run's Twingate connectors whose
+            instance left the spec (and Remote Networks the run created that
+            nothing uses any more, once empty).  Failures are returned, the
+            records stay and a later destroy retries them.
+
+            :param aspects: Aspects carrying the run id.
+
+            :returns: The ``(step, exception)`` failures.
+        """
+        failures: List[Tuple[str, BaseException]] = []
+        control_plane = getattr(self, "_vpn_control_plane", None)
+        run_id = self._aspect_attr(aspects=aspects, name="runid", default=None)
+        if control_plane is None or run_id is None or len(str(run_id)) == 0:
+            return failures
+        if twingate_ledger(vpn_control_plane=control_plane,
+                           run_id=str(run_id)) is None:
+            return failures
+        # Only a spec whose instances can be read is compared: an unreadable
+        # spec must never read as "every instance was removed".
+        spec_instances = getattr(self._spec, "instances", None)
+        if spec_instances is None:
+            return failures
+        instances = list(spec_instances)
+        sweep = _FailureCollector()
+        reconcile_twingate_joins(vpn_control_plane=control_plane,
+                                 instances=instances, run_id=str(run_id),
+                                 aspects=aspects, sweep=sweep)
+        failures = sweep.failures
+        return failures
+
+    def _destroy_vpn_connectors(self, *,
+                                aspects: Any) -> List[Tuple[str, BaseException]]:
+        """
+            Delete the run's Twingate connectors (and the Remote Networks the
+            run created, once empty) through the venue's
+            ``_vpn_control_plane``, attempting every step.
+
+            :param aspects: Aspects carrying the run id.
+
+            :returns: The ``(step, exception)`` failures.
+        """
+        failures: List[Tuple[str, BaseException]] = []
+        control_plane = getattr(self, "_vpn_control_plane", None)
+        run_id = self._aspect_attr(aspects=aspects, name="runid", default=None)
+        if control_plane is None or run_id is None or len(str(run_id)) == 0:
+            return failures
+
+        instances = list(getattr(self._spec, "instances", None) or [])
+        has_join = any(is_twingate_join(instance=inst) for inst in instances)
+        ledger = twingate_ledger(vpn_control_plane=control_plane,
+                                 run_id=str(run_id))
+        if not has_join and ledger is None:
+            return failures
+
+        sweep = _FailureCollector()
+        destroy_twingate_joins(vpn_control_plane=control_plane,
+                               instances=instances, run_id=str(run_id),
+                               aspects=aspects, sweep=sweep)
+        failures = sweep.failures
+        return failures
 
     @abstractmethod
     def _destroy_impl(self, *, aspects: Any) -> None:
@@ -375,3 +531,47 @@ class CloudProvisioner(ABC):
             return rtnval
         rtnval = getattr(aspects, name, default)
         return rtnval
+class _FailureCollector:
+    """
+        The DestroySweep step protocol (``run`` / ``attempt``) for the base
+        class's VPN cleanup; the base raises the collected failures itself.
+    """
+
+    def __init__(self) -> None:
+        self.failures: List[Tuple[str, BaseException]] = []
+        return
+
+    def run(self, *, step: str, func: Callable[[], Any]) -> Optional[Any]:
+        """
+            Run one step, recording an ``Exception`` it raises.
+
+            :param step: Step label.
+            :param func: The step.
+
+            :returns: The step's value, or None when it failed.
+        """
+        try:
+            rtnval = func()
+        # D42 P3: every destroy step is attempted and failures are raised
+        # together; ConfigurationError / SemanticError (BaseException) pass.
+        except Exception as xcpt:
+            _logger.warning("Destroy step failed: %s: %s", step, xcpt)
+            self.failures.append((step, xcpt))
+            rtnval = None
+        return rtnval
+
+    def attempt(self, *, step: str, func: Callable[[], Any]) -> bool:
+        """
+            Run one step like :meth:`run`; report whether it succeeded.
+
+            :param step: Step label.
+            :param func: The step.
+
+            :returns: True when the step raised nothing.
+        """
+        before = len(self.failures)
+        self.run(step=step, func=func)
+        rtnval = len(self.failures) == before
+        return rtnval
+
+

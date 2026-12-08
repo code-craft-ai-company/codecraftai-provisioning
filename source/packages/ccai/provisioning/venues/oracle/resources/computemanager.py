@@ -52,6 +52,7 @@ from ccai.provisioning.venues.oracle.ocitagging import (
 from ccai.provisioning.venues.oracle.resources.imageresolver import (
     ImageResolver
 )
+from ccai.provisioning.model.vpn.twingatejoin import TwingateConnectorKey
 
 
 # OCI instance lifecycle states that count as "present".
@@ -242,6 +243,9 @@ class ComputeManager:
             rendered_hostname = instance.vpn_join.hostname_template.replace(
                 "{instance_name}", instance.name
             )
+            if isinstance(authkey, TwingateConnectorKey):
+                # D80: the connector name, rendered with the run id.
+                rendered_hostname = authkey.connector_name
 
         # The shared composer folds VPN join, Python environments and the
         # raw user_data_script into one document.

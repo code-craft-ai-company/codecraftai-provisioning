@@ -61,3 +61,19 @@
   AlmaLinux instances were rejected at render time. `SUPPORTED_*_FAMILIES`
   now derive from `ImageFamily`; `is_windows_family` is exported for
   venues (vSphere) that branch on guest OS.
+- [x] 31. Twingate joins without pre-made account objects (D80): `TwingateConnectorKey`
+  from `mint_vpn_authkey`, connector creation and token generation at render
+  time, cleanup after partial failure, `destroy_twingate_joins` in
+  `CloudProvisioner.destroy`, `vpn_connector` / `vpn_remote_network` apply-result
+  entries, field-level validation, Twingate-aware `deregister_devices_by_hostname`,
+  and RunPod refusal. bringup.sh now runs Twingate's documented setup script.
+  The previous `routes.list` was not a Twingate concept and has been removed.
+  Tests: `venues/test_twingate_join.py`.
+- [x] 32. D80 review fixes: per-instance connector names (template check, unique
+  names, no re-tokening across instances); 429 handling via restclient-twingate
+  with destroy reporting what is left; Twingate record rebuilt from
+  `result.yaml` for destroy and re-apply, with dropped connectors deleted;
+  apt/dnf image check; validation in all cloud-init venues; cleanup after a
+  failed venue teardown; emptiness check before the failed-join network
+  delete; copyable key; Provision-permission docs.
+

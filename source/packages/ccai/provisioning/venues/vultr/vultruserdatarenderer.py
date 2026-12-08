@@ -19,6 +19,7 @@ from ccai.provisioning.cloudinit.bootstraprenderer import (
     render_instance_user_data
 )
 from ccai.provisioning.model.cloud.cloudinstance import CloudInstance
+from ccai.provisioning.model.vpn.twingatejoin import TwingateConnectorKey
 
 
 class VultrUserDataRenderer:
@@ -46,6 +47,9 @@ class VultrUserDataRenderer:
             rendered_hostname = instance.vpn_join.hostname_template.replace(
                 "{instance_name}", instance.name
             )
+            if isinstance(authkey, TwingateConnectorKey):
+                # D80: the connector name, rendered with the run id.
+                rendered_hostname = authkey.connector_name
 
         # The shared composer folds VPN join, Python environments and the
         # raw user_data_script into one document.

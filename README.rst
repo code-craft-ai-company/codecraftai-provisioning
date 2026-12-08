@@ -12,6 +12,7 @@ Highlights
 - Top-level ``ProvisioningEngine`` that drives a provisioning run end-to-end.
 - Integrates with ``codecraftai-landscaping`` so cloud-provisioned hosts can be folded into a landscape once they exist.
 - Cloud authentication via ``codecraftai-credentials``.
+- VPN joins: Tailscale (minted single-use auth keys) and Twingate (D80). For a Twingate join the venue's ``vpn_control_plane`` must be a ``ccai.restclient.twingate.TwingateClient`` (``codecraftai-restclient-twingate>=1.4.0``). Apply creates the Remote Network named by ``vpn_join.network`` if it is missing, and creates one Connector per instance, named from ``hostname_template`` (which must contain ``{run_id}``). cloud-init receives the connector's tokens and runs Twingate's connector setup. Destroy deletes the run's connectors, plus the Remote Network if the run created it and it is empty. With a state store, destroy and re-apply also work from a fresh process. Requirements: the template must contain ``{name}`` and ``{run_id}``; images need apt-get or dnf (not RHEL 7 or Amazon Linux 2); and the Twingate API key must have the "Read, Write & Provision" level. See ``specs/cloud-init-injection/design.md``.
 
 Repository Structure
 ====================

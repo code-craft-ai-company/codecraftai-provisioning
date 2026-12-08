@@ -45,6 +45,32 @@ cloud-init document fragment for a `VPNJoinSpec`.
    and the optional `--advertise-routes` / `--advertise-exit-node` flags.
 5. WHEN `spec.provider == "twingate"` THE SYSTEM SHALL emit Twingate connector
    install + service-start commands rather than `tailscale up`.
+6. WHEN `spec.provider == "twingate"` (D80) THE SYSTEM SHALL create (or reuse) the
+   instance's Twingate Connector in the Remote Network `vpn_join.network`
+   (creating that network when missing), generate its tokens once, and write
+   `TWINGATE_NETWORK` / `TWINGATE_ACCESS_TOKEN` / `TWINGATE_REFRESH_TOKEN` to
+   `/etc/twingate/connector.conf`. Twingate's setup script then installs and
+   starts the connector. No token SHALL appear in `runcmd`, scripts, logs or
+   error messages.
+7. WHEN that join fails part-way THE SYSTEM SHALL remove the connector and the
+   Remote Network the failed call created before re-raising.
+8. WHEN a run is destroyed THE SYSTEM SHALL delete its connectors, and a Remote
+   Network only if the run created it and it is empty. A connector that is
+   already gone SHALL count as deleted, every step SHALL be attempted, and
+   failures SHALL be raised together.
+9. Validation SHALL name each offending field of a Twingate join:
+   `vpn_join.network` missing; `hostname_template` without `{run_id}`, without
+   `{name}` / `{instance_name}`, with `{index}` or an unknown token, or
+   rendering an invalid DNS name; `advertise_tags`; `advertise_routes`;
+   `connector_token_credential`; a Windows `image.family`; or a Linux image
+   without apt-get / dnf (RHEL 7, Amazon Linux 2). It SHALL refuse two
+   instances that render the same connector name. Every venue that renders
+   cloud-init SHALL run this in `validate()`.
+10. A connector minted for one instance SHALL never be re-tokened for another.
+11. Destroy and re-apply SHALL rebuild the run's Twingate record from the
+    saved apply result. A re-apply SHALL delete connectors whose instance left
+    the spec. Destroy SHALL remove the connectors even when the venue teardown
+    raises.
 
 ---
 
