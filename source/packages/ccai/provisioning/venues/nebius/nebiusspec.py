@@ -59,7 +59,9 @@ class NebiusSpec:
                  buckets: Optional[List[CloudObjectBucket]] = None,
                  dns_records: Optional[List[CloudDnsRecord]] = None,
                  shared_filesystems: Optional[List[CloudSharedFilesystem]] = None,
-                 load_balancers: Optional[List[CloudLoadBalancer]] = None
+                 load_balancers: Optional[List[CloudLoadBalancer]] = None,
+                 infiniband_fabric: Optional[str] = None,
+                 stop_vms_to_attach_filesystems: bool = False
                  ) -> None:
         """
             Construct a NebiusSpec.
@@ -76,6 +78,16 @@ class NebiusSpec:
             :param dns_records: List of CloudDnsRecord.
             :param shared_filesystems: List of CloudSharedFilesystem.
             :param load_balancers: List of CloudLoadBalancer.
+            :param infiniband_fabric: Optional InfiniBand fabric for the GPU
+                clusters this spec creates (``GpuClusterSpec.infiniband_fabric``,
+                e.g. ``fabric-3``; see docs.nebius.com/compute/clusters/gpu).
+                ``None`` sends no fabric and leaves the choice to Nebius.
+            :param stop_vms_to_attach_filesystems: Opt in to stop an existing
+                running VM, attach a shared filesystem it lacks and start it
+                again (Nebius attaches filesystems only to stopped VMs).  Off
+                by default: apply then refuses such a change, and plan shows
+                it.  New VMs get their filesystems at creation and are never
+                stopped.
         """
         self.parent_id: str = parent_id
         self.region_id: Optional[str] = region_id
@@ -109,4 +121,7 @@ class NebiusSpec:
         self.load_balancers: List[CloudLoadBalancer] = (
             list(load_balancers) if load_balancers is not None else []
         )
+        self.infiniband_fabric: Optional[str] = infiniband_fabric
+        self.stop_vms_to_attach_filesystems: bool = (
+            stop_vms_to_attach_filesystems is True)
         return

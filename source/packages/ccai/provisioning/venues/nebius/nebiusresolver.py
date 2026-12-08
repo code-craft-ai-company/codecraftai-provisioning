@@ -93,6 +93,60 @@ class NebiusResolver:
         rtnval = "img-{}-{}-{}".format(family, version_slug, architecture)
         return rtnval
 
+    def image_family_for(self, *, family: str, version: str,
+                         accelerated: bool) -> str:
+        """
+            Map a neutral image onto a Nebius public image family.
+
+            Nebius boot images are chosen by family and resolved to the
+            latest image of it (``GET /compute/v1/images/get-latest-by-family``,
+            nebius/compute/v1/image_service.proto).  Public families are named
+            ``<distro><version>-<variant>``, e.g. ``ubuntu24.04-driverless``
+            and ``ubuntu24.04-cuda12`` (docs.nebius.com/compute/storage/
+            boot-disk-images).  A neutral family that already carries a digit
+            (``ubuntu24.04-cuda13.0``) is taken as a Nebius family verbatim;
+            otherwise ``<family><version>-cuda12`` is chosen for an instance
+            with accelerators and ``<family><version>-driverless`` for one
+            without.
+
+            :param family: The neutral image family (e.g. ``ubuntu``).
+            :param version: The image version (e.g. ``24.04``).
+            :param accelerated: Whether the instance has accelerators.
+
+            :returns: The Nebius image family.
+
+            :raises: NebiusValidationError when a component is empty.
+        """
+        if family is None or len(family.strip()) == 0:
+            raise NebiusValidationError("image family must not be empty.")
+        family = family.strip()
+        if any(char.isdigit() for char in family):
+            rtnval = family
+            return rtnval
+        if version is None or len(version.strip()) == 0:
+            raise NebiusValidationError("image version must not be empty.")
+        variant = "cuda12" if accelerated is True else "driverless"
+        rtnval = "{}{}-{}".format(family.lower(), version.strip(), variant)
+        return rtnval
+
+    @staticmethod
+    def cpu_architecture_of(*, architecture: Optional[str]) -> Optional[str]:
+        """
+            Map a neutral CPU architecture onto the Nebius image value.
+
+            :param architecture: ``x86_64``/``amd64`` or ``arm64``/``aarch64``.
+
+            :returns: ``AMD64`` / ``ARM64`` (Image.spec.cpu_architecture), or
+                ``None`` for an unknown or empty value.
+        """
+        value = (architecture or "").strip().lower()
+        rtnval: Optional[str] = None
+        if value in ("x86_64", "amd64", "x86-64"):
+            rtnval = "AMD64"
+        elif value in ("arm64", "aarch64"):
+            rtnval = "ARM64"
+        return rtnval
+
     def size_to_preset(self, *, size_hint: str,
                        accelerators: Optional[List[CloudAcceleratorSpec]] = None,
                        interconnect: Optional[CloudInterconnect] = None) -> str:

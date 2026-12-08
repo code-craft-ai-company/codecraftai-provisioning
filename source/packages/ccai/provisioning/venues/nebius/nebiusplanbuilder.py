@@ -19,8 +19,17 @@ from ccai.provisioning.model.cloud.plannedactionintent import (
     PlannedActionIntent
 )
 from ccai.provisioning.model.cloud.provisioningplan import ProvisioningPlan
-from ccai.provisioning.venues.nebius.nebiusownership import run_key_name
+from ccai.provisioning.venues.nebius.nebiusownership import (
+    client_aspects, run_key_name
+)
+from ccai.provisioning.venues.nebius.nebiuspreflight import (
+    filesystem_mounts, missing_filesystems
+)
 from ccai.provisioning.venues.nebius.nebiusspec import NebiusSpec
+
+
+# PlannedAction.diff key naming the filesystems an existing VM lacks.
+ATTACH_FILESYSTEMS_KEY = "attach_filesystems"
 
 
 def _action(*, intent: PlannedActionIntent, kind: str, name: str,
@@ -97,9 +106,10 @@ class NebiusPlanBuilder:
             :returns: A ProvisioningPlan.
         """
         actions: List[PlannedAction] = []
+        rest = client_aspects(aspects=aspects)
 
         existing_vpcs = self._client.vpcs.list(project_id=spec.parent_id,
-                                               aspects=aspects)
+                                               aspects=rest)
         vpc_by_name: Dict[str, Any] = {}
         for net in spec.networks:
             found = self._find_owned(records=existing_vpcs, run_id=run_id,
@@ -119,7 +129,7 @@ class NebiusPlanBuilder:
                                         kind="subnet", name=subnet.name))
                 continue
             existing_subnets = self._client.subnets.list(
-                vpc_id=parent_vpc.id, aspects=aspects,
+                vpc_id=parent_vpc.id, aspects=rest,
             )
             found = self._find_owned(records=existing_subnets, run_id=run_id,
                                      resource_name=subnet.name)
@@ -137,7 +147,7 @@ class NebiusPlanBuilder:
                                         kind="sg", name=sg.name))
                 continue
             existing_sgs = self._client.security_groups.list(
-                vpc_id=parent_vpc.id, aspects=aspects,
+                vpc_id=parent_vpc.id, aspects=rest,
             )
             found = self._find_owned(records=existing_sgs, run_id=run_id,
                                      resource_name=sg.name)
@@ -148,7 +158,7 @@ class NebiusPlanBuilder:
                 actions.append(_action(intent=PlannedActionIntent.SKIP,
                                         kind="sg", name=sg.name))
 
-        existing_keys = self._client.ssh_keys.list(aspects=aspects)
+        existing_keys = self._client.ssh_keys.list(aspects=rest)
         for kp in spec.keypairs:
             found: Optional[Any] = None
             for key in existing_keys:
@@ -164,26 +174,44 @@ class NebiusPlanBuilder:
                                         kind="keypair", name=kp.name))
 
         existing_vms = self._client.vms.list(project_id=spec.parent_id,
-                                             aspects=aspects)
+                                             aspects=rest)
+        mounts, _ = filesystem_mounts(spec=spec)
         for inst in spec.instances:
             found = self._find_owned(records=existing_vms, run_id=run_id,
                                      resource_name=inst.name)
             if found is None:
                 actions.append(_action(intent=PlannedActionIntent.CREATE,
                                         kind="instance", name=inst.name))
-            elif self._instance_drifted(existing=found, desired=inst,
-                                        resolver=self._resolver):
+                continue
+            if self._instance_drifted(existing=found, desired=inst,
+                                      resolver=self._resolver):
                 actions.append(_action(
                     intent=PlannedActionIntent.UPDATE, kind="instance",
                     name=inst.name,
                     diff={"note": "platform/preset drift — recreate"},
                 ))
-            else:
-                actions.append(_action(intent=PlannedActionIntent.SKIP,
-                                        kind="instance", name=inst.name))
-
+                continue
+            # A new VM gets its filesystems at creation; an existing one
+            # can only get them while stopped (Nebius docs), so a missing
+            # filesystem is a disruptive change: shown here, refused by
+            # apply unless NebiusSpec.stop_vms_to_attach_filesystems is set.
+            missing = missing_filesystems(vm=found,
+                                          mounts=mounts.get(inst.name, []))
+            if len(missing) > 0:
+                actions.append(_action(
+                    intent=PlannedActionIntent.UPDATE, kind="instance",
+                    name=inst.name,
+                    diff={ATTACH_FILESYSTEMS_KEY: [m["filesystem"]
+                                                   for m in missing],
+                          "note": ("attach shared filesystems: stops and "
+                                   "restarts the VM; needs NebiusSpec."
+                                   "stop_vms_to_attach_filesystems=True")},
+                ))
+                continue
+            actions.append(_action(intent=PlannedActionIntent.SKIP,
+                                    kind="instance", name=inst.name))
         existing_disks = self._client.disks.list(project_id=spec.parent_id,
-                                                 aspects=aspects)
+                                                 aspects=rest)
         for vol in spec.volumes:
             found = self._find_owned(records=existing_disks, run_id=run_id,
                                      resource_name=vol.name)

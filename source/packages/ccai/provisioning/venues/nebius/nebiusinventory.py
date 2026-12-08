@@ -16,6 +16,7 @@ from typing import Any, List
 from ccai.provisioning.model.cloud.provisionedresource import (
     ProvisionedResource
 )
+from ccai.provisioning.venues.nebius.nebiusownership import client_aspects
 
 
 class NebiusInventory:
@@ -84,10 +85,11 @@ class NebiusInventory:
             :returns: A list of ProvisionedResource records.
         """
         parent_id = spec.parent_id
+        rest = client_aspects(aspects=aspects)
         out: List[ProvisionedResource] = []
 
         for vpc in self._client.vpcs.list(project_id=parent_id,
-                                          aspects=aspects):
+                                          aspects=rest):
             if self._is_owned(record=vpc, run_id=run_id):
                 out.append(ProvisionedResource(
                     kind="network", name=self._name_of(record=vpc),
@@ -96,11 +98,11 @@ class NebiusInventory:
                 ))
 
         for vpc in self._client.vpcs.list(project_id=parent_id,
-                                          aspects=aspects):
+                                          aspects=rest):
             if not self._is_owned(record=vpc, run_id=run_id):
                 continue
             for subnet in self._client.subnets.list(vpc_id=vpc.id,
-                                                    aspects=aspects):
+                                                    aspects=rest):
                 if self._is_owned(record=subnet, run_id=run_id):
                     out.append(ProvisionedResource(
                         kind="subnet", name=self._name_of(record=subnet),
@@ -108,7 +110,7 @@ class NebiusInventory:
                         attributes={"subnet_id": subnet.id},
                     ))
             for sg in self._client.security_groups.list(vpc_id=vpc.id,
-                                                        aspects=aspects):
+                                                        aspects=rest):
                 if self._is_owned(record=sg, run_id=run_id):
                     out.append(ProvisionedResource(
                         kind="sg", name=self._name_of(record=sg),
@@ -117,7 +119,7 @@ class NebiusInventory:
                     ))
 
         for pg in self._client.placement_groups.list(project_id=parent_id,
-                                                     aspects=aspects):
+                                                     aspects=rest):
             if self._is_owned(record=pg, run_id=run_id):
                 out.append(ProvisionedResource(
                     kind="placement_group", name=self._name_of(record=pg),
@@ -126,7 +128,7 @@ class NebiusInventory:
                 ))
 
         for vm in self._client.vms.list(project_id=parent_id,
-                                        aspects=aspects):
+                                        aspects=rest):
             if self._is_owned(record=vm, run_id=run_id):
                 out.append(ProvisionedResource(
                     kind="instance", name=self._name_of(record=vm),
@@ -135,7 +137,7 @@ class NebiusInventory:
                 ))
 
         for disk in self._client.disks.list(project_id=parent_id,
-                                            aspects=aspects):
+                                            aspects=rest):
             if self._is_owned(record=disk, run_id=run_id):
                 out.append(ProvisionedResource(
                     kind="volume", name=self._name_of(record=disk),
