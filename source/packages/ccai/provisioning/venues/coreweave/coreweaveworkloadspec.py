@@ -18,6 +18,8 @@ from ccai.provisioning.model.workload.workloadcluster import WorkloadCluster
 from ccai.provisioning.model.workload.workloadjob import WorkloadJob
 from ccai.provisioning.model.workload.workloadservice import WorkloadService
 
+from ccai.provisioning.venues.coreweave.cwsunksettings import SunkSettings
+
 
 class CoreweaveWorkloadSpec:
     """
@@ -27,7 +29,8 @@ class CoreweaveWorkloadSpec:
         It carries the target cluster identifier, the optional
         :class:`WorkloadCluster` node-pool descriptor, the list of
         :class:`WorkloadJob` and :class:`WorkloadService` resources, and the
-        optional Sunk (Slurm-on-K8s) sub-mode flag. Per-workload
+        optional Sunk (Slurm-on-K8s) sub-mode flag with its
+        :class:`SunkSettings`. Per-workload
         :class:`VPNJoinSpec` instances are supplied through ``vpn_joins``
         keyed by workload name.
     """
@@ -39,7 +42,8 @@ class CoreweaveWorkloadSpec:
                  services: Optional[List[WorkloadService]] = None,
                  sub_mode: Optional[str] = None,
                  vpn_joins: Optional[Dict[str, Any]] = None,
-                 csi_bindings: Optional[Dict[str, str]] = None) -> None:
+                 csi_bindings: Optional[Dict[str, str]] = None,
+                 sunk: Optional[SunkSettings] = None) -> None:
         """
             Construct a :class:`CoreweaveWorkloadSpec`.
 
@@ -58,6 +62,9 @@ class CoreweaveWorkloadSpec:
             :param vpn_joins: Optional ``workload-name -> VPNJoinSpec`` map.
             :param csi_bindings: Optional ``shared-fs-id -> StorageClass``
                 map used to bind shared-filesystem PVCs.
+            :param sunk: The :class:`SunkSettings` of ``sub_mode="sunk"``
+                (the SUNK Self-Service cluster and the slurmrestd settings
+                the jobs are submitted with). Required for that sub-mode.
 
             :returns: ``None``.
         """
@@ -70,6 +77,7 @@ class CoreweaveWorkloadSpec:
         self.sub_mode = sub_mode
         self.vpn_joins = vpn_joins if vpn_joins is not None else {}
         self.csi_bindings = csi_bindings if csi_bindings is not None else {}
+        self.sunk = sunk
         return
 
 

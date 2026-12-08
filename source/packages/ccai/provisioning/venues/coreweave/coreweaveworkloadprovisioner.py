@@ -13,7 +13,9 @@ __credits__ = []
 
 
 import json
+import logging
 import os
+import time
 
 from typing import Any, Dict, List, Optional
 
@@ -64,7 +66,9 @@ from ccai.provisioning.venues.coreweave.coreweaveworkloadspec import (
     CoreweaveWorkloadSpec
 )
 from ccai.provisioning.venues.coreweave.cwerrors import (
-    ConfirmationRequiredError, CwKubeconfigError, CwValidationError
+    ConfirmationRequiredError, CwConflictError, CwKubeconfigError,
+    CwSlurmSubmitError, CwSunkClusterError, CwSunkTimeoutError,
+    CwValidationError
 )
 from ccai.provisioning.venues.coreweave.cwlabeltranslator import (
     CwLabelTranslator
@@ -75,8 +79,15 @@ from ccai.provisioning.venues.coreweave.cwmanifestrenderer import (
 from ccai.provisioning.venues.coreweave.cwnodepoolselector import (
     CwNodePoolSelector
 )
-from ccai.provisioning.venues.coreweave.cwsunkrenderer import CwSunkRenderer
+from ccai.provisioning.venues.coreweave.cwslurmrest import (
+    SlurmRestClient, job_comment, job_states, mint_slurm_jwt
+)
+from ccai.provisioning.venues.coreweave.cwsunkkubeapi import CwSunkKubeApi
+from ccai.provisioning.venues.coreweave.cwsunkrenderer import (
+    CwSunkRenderer, SLURM_JOB_COMMENT_PREFIX, scim_secret_name
+)
 from ccai.provisioning.venues.coreweave.cwvpnsidecar import CwVpnSidecar
+from ccai.provisioning.venues.destroysweep import DestroySweep
 from ccai.provisioning.venues.vpncleanup import (
     deregister_devices_by_hostname
 )
@@ -97,6 +108,27 @@ _SUNK_PRIMITIVES = {"StatefulSet": "statefulsets",
 # The Sunk kinds whose primitive offers ``wait_for_ready`` (interop-kubernetes
 # 1.4.0 has no Deployment waiter).
 _SUNK_WAITABLE_KINDS = frozenset({"StatefulSet", "DaemonSet"})
+
+# The aspects the SUNK sub-mode waits and calls with when the caller passes
+# no AspectsKubernetes (D31: the package default, overridable). A new SUNK
+# Self-Service cluster "can take up to around 40 minutes to become ready"
+# (SUNK Self-Service cluster lifecycle and reconciliation), so the default
+# completion_timeout is an hour, polled every 30 seconds; single attempts.
+DEFAULT_SUNK_ASPECTS = AspectsKubernetes(completion_timeout=3600.0,
+                                         completion_interval=30.0)
+
+# The key SUNK reads the JWT signing key from (slurm parameter reference,
+# ``jwt.existingSecret``: "a non-empty JWT signing key under jwt.key").
+_JWT_SECRET_KEY = "jwt.key"
+
+# The run's Slurm job record: a run-labelled ConfigMap holding
+# {"run_id": ..., "jobs": {job name: Slurm job id}} under one key, so a
+# re-apply never submits a recorded job again (slurmctld forgets finished
+# jobs after MinJobAge, 300 s by default per the Slurm documentation).
+_JOB_RECORD_SUFFIX = "-ccai-slurm-jobs"
+_JOB_RECORD_KEY = "jobs.json"
+
+logger = logging.getLogger(__name__)
 
 
 def _first_accelerator(workload: Any) -> Optional[Any]:
@@ -229,6 +261,101 @@ def _kubernetes_aspects(aspects: Any) -> AspectsKubernetes:
     return rtnval
 
 
+def _sunk_aspects(aspects: Any) -> AspectsKubernetes:
+    """
+        Pick the aspects the SUNK sub-mode calls and waits with.
+
+        :param aspects: The aspects the lifecycle verb was called with.
+
+        :returns: ``aspects`` when it is an :class:`AspectsKubernetes`,
+            otherwise :data:`DEFAULT_SUNK_ASPECTS`.
+    """
+    if isinstance(aspects, AspectsKubernetes) is True:
+        rtnval = aspects
+        return rtnval
+
+    rtnval = DEFAULT_SUNK_ASPECTS
+    return rtnval
+
+
+def _labels_of(obj: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """
+        The ``metadata.labels`` of a raw object (or of bare metadata).
+
+        :param obj: An object dict, a metadata dict, or ``None``.
+
+        :returns: The labels (empty when there are none).
+    """
+    if obj is None:
+        rtnval: Dict[str, Any] = {}
+        return rtnval
+    metadata = obj.get("metadata", obj)
+    labels = metadata.get("labels", None) if isinstance(metadata, dict) \
+        else None
+    rtnval = dict(labels) if isinstance(labels, dict) else {}
+    return rtnval
+
+
+def _conditions_of(obj: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
+    """
+        The ``status.conditions`` of a SunkCluster, keyed by type.
+
+        :param obj: The SunkCluster object.
+
+        :returns: ``type -> condition``.
+    """
+    status = obj.get("status", None) or {}
+    rtnval: Dict[str, Dict[str, Any]] = {}
+    for condition in status.get("conditions", None) or []:
+        if isinstance(condition, dict) and "type" in condition:
+            rtnval[str(condition["type"])] = condition
+    return rtnval
+
+
+def _is_deleting(obj: Optional[Dict[str, Any]]) -> bool:
+    """
+        Report whether an object is being deleted (``deletionTimestamp``).
+
+        :param obj: The object, or ``None``.
+
+        :returns: ``True`` when its deletion has started.
+    """
+    if obj is None:
+        rtnval = False
+        return rtnval
+    metadata = obj.get("metadata", None) or {}
+    rtnval = metadata.get("deletionTimestamp", None) is not None
+    return rtnval
+
+
+def _is_ready(obj: Dict[str, Any]) -> bool:
+    """
+        Report whether a SunkCluster's aggregate ``Ready`` condition is
+        ``True`` and it is not being deleted.
+
+        :param obj: The SunkCluster.
+
+        :returns: ``True`` when ready.
+    """
+    ready = _conditions_of(obj).get("Ready", {})
+    rtnval = str(ready.get("status", "")) == "True" \
+        and _is_deleting(obj) is False
+    return rtnval
+
+
+def _api_status(error: BaseException) -> int:
+    """
+        The HTTP status carried by a Kubernetes API error (0 for none).
+
+        :param error: The raised error.
+
+        :returns: The status code.
+    """
+    status = getattr(error, "status", 0)
+    rtnval = status if isinstance(status, int) else 0
+    return rtnval
+
+
 def _coreweave_aspects(aspects: Any) -> AspectsCoreweave:
     """
         Pick the aspects to hand a CoreWeave REST client call.
@@ -272,12 +399,13 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
         :class:`WorkloadService`, and :class:`WorkloadCluster`, translating
         them to Kubernetes Jobs / Deployments / Services / PVCs through
         :class:`CwManifestRenderer` and the Kubernetes workload primitives.
-        ``sub_mode="sunk"`` selects the Slurm-on-K8s path: the
-        :class:`CwSunkRenderer` bundle (MySQL StatefulSet, slurmctld
-        Deployment, slurmd DaemonSet) applied through the StatefulSet,
-        Deployment and DaemonSet primitives. It is refused at validate and
-        apply until the renderer and Slurm job submission are real (D49);
-        destroy and inventory already handle the bundle.
+        ``sub_mode="sunk"`` with :class:`SunkSettings` selects SUNK
+        Self-Service (D80): apply creates the run's SCIM token Secret (when
+        given) and one ``SunkCluster`` custom resource, waits for its
+        ``Ready`` condition, then submits the spec's jobs as Slurm batch
+        jobs through slurmrestd with a JWT. Destroy deletes the SunkCluster
+        and the Secret when they carry the run's label. ``sub_mode="sunk"``
+        without settings is refused at validate and apply.
     """
 
     VENUE_NAME: str = "coreweave"
@@ -286,7 +414,8 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                  coreweave_client: CoreweaveClient,
                  spec: CoreweaveWorkloadSpec,
                  kubernetes_client: Optional[KubernetesClient] = None,
-                 vpn_control_plane: Optional[Any] = None) -> None:
+                 vpn_control_plane: Optional[Any] = None,
+                 slurm_rest_session: Optional[Any] = None) -> None:
         """
             Construct a :class:`CoreweaveWorkloadProvisioner`.
 
@@ -299,6 +428,9 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                 client is built lazily from a freshly-minted kubeconfig.
             :param vpn_control_plane: Optional ``IVPNControlPlane`` used to
                 mint VPN auth keys and de-register devices on destroy.
+            :param slurm_rest_session: Optional ``requests.Session``-like
+                object slurmrestd calls go through (test seam); by default
+                each run uses a new TLS-verifying session.
 
             :returns: ``None``.
         """
@@ -308,6 +440,7 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
         self._spec = spec
         self._kubernetes_client = kubernetes_client
         self._vpn_control_plane = vpn_control_plane
+        self._slurm_rest_session = slurm_rest_session
 
         self._labels = CwLabelTranslator()
         self._sunk = CwSunkRenderer()
@@ -429,6 +562,14 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
             err_msg = os.linesep.join(err_msg_lines)
             raise CwValidationError(err_msg)
 
+        if self._spec.sub_mode == "sunk":
+            # SUNK Self-Service creates its own Node Pools from the
+            # SunkCluster's spec.nodes, so the existing pools are not
+            # matched and no CSI binding is involved.
+            self._validate_sunk()
+            rtnval = ValidationResult(ok=True)
+            return rtnval
+
         # Every accelerator-bearing workload must resolve to a node pool.
         selector = self._node_pool_selector(aspects=aspects)
         all_workloads = list(self._spec.jobs) + list(self._spec.services)
@@ -457,15 +598,67 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
         rtnval = ValidationResult(ok=True)
         return rtnval
 
+    def _validate_sunk(self) -> None:
+        """
+            Validate a ``sub_mode='sunk'`` spec that carries
+            :class:`SunkSettings`.
+
+            :returns: ``None``.
+
+            :raises: :class:`CwValidationError` naming every problem.
+        """
+        problems: List[str] = []
+
+        if len(self._spec.services) > 0:
+            problems.append("services are not supported with "
+                            "sub_mode='sunk' (Slurm runs batch jobs); "
+                            "SERVICES: {}".format(", ".join(
+                                sorted(svc.name for svc in
+                                       self._spec.services))))
+
+        job_names = [job.name for job in self._spec.jobs]
+        duplicates = sorted({name for name in job_names
+                             if job_names.count(name) > 1})
+        if len(duplicates) > 0:
+            problems.append("job names must be unique (a re-apply finds the "
+                            "run's Slurm jobs by name); DUPLICATES: "
+                            "{}".format(", ".join(duplicates)))
+
+        for job in self._spec.jobs:
+            command = getattr(job, "command", None) or []
+            if len(command) == 0:
+                problems.append("job {!r}: a command is required (it runs "
+                                "as 'srun --container-image=<image> "
+                                "<command>').".format(job.name))
+            image = getattr(job, "image", "") or ""
+            if "@" in image:
+                problems.append("job {!r}: image digests (@) are not "
+                                "supported by the Pyxis image reference; "
+                                "use a tag.".format(job.name))
+            mounts = getattr(job, "shared_fs_mounts", None) or []
+            if len(mounts) > 0:
+                problems.append("job {!r}: shared_fs_mounts are not "
+                                "supported with sub_mode='sunk'; SUNK "
+                                "mounts the home directory and its "
+                                "storage on every node.".format(job.name))
+
+        if len(problems) > 0:
+            err_msg_lines = ["The sub_mode='sunk' spec is not valid."]
+            for problem in problems:
+                err_msg_lines.append("- {}".format(problem))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwValidationError(err_msg)
+
+        self._spec.sunk.validate(submits_jobs=len(self._spec.jobs) > 0)
+        return
+
     def _reject_unimplemented_features(self) -> None:
         """
             Refuse spec features the CoreWeave venue cannot realise yet.
 
-            - ``sub_mode='sunk'``: the rendered Sunk bundle is not runnable
-              (the MySQL StatefulSet has no root-password setting) and the
-              spec's jobs are never submitted to Slurm (MYT-077, D49). The
-              typed-spec apply in :meth:`_apply_sunk` stays dormant behind
-              this refusal.
+            - ``sub_mode='sunk'`` without :class:`SunkSettings`: there is no
+              SUNK cluster to create and nothing to submit the jobs with.
+              The pre-D80 bundle (:meth:`_apply_sunk`) stays dormant.
             - ``vpn_joins``: no Tailscale sidecar or auth key is wired into
               the rendered workloads, so the workloads would never join the
               tailnet (MYT-407).
@@ -474,15 +667,17 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
 
             :raises: :class:`CwValidationError` naming the refused feature.
         """
-        if self._spec.sub_mode == "sunk":
+        if self._spec.sub_mode == "sunk" and self._spec.sunk is None:
             err_msg_lines = ["The CoreWeave venue cannot apply sub_mode='sunk' "
-                             "yet."]
-            err_msg_lines.append("The Sunk renderer does not produce a "
-                                 "runnable bundle (the MySQL StatefulSet has "
-                                 "no root-password setting).")
-            err_msg_lines.append("The spec's jobs are not submitted to Slurm.")
-            err_msg_lines.append("Run the workloads as Kubernetes Jobs / "
-                                 "Services (no sub_mode) until both exist.")
+                             "without SunkSettings."]
+            err_msg_lines.append("Set CoreweaveWorkloadSpec.sunk: the SUNK "
+                                 "Self-Service cluster (cluster_name, node "
+                                 "groups) and the slurmrestd settings "
+                                 "(restd_url, slurm_user, token source) the "
+                                 "Slurm jobs are submitted with.")
+            err_msg_lines.append("The pre-D80 in-venue bundle (a MySQL "
+                                 "StatefulSet with no root-password setting) "
+                                 "is not SUNK and is never applied.")
             err_msg = os.linesep.join(err_msg_lines)
             raise CwValidationError(err_msg)
 
@@ -535,7 +730,13 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                                          resource_kind="Namespace",
                                          resource_name=namespace))
 
-        if self._spec.sub_mode == "sunk":
+        if self._spec.sub_mode == "sunk" and self._spec.sunk is not None:
+            sunk_actions = self._plan_sunk_cluster(kube=kube,
+                                                   namespace=namespace,
+                                                   aspects=aspects)
+            for entry in sunk_actions:
+                actions.append(entry)
+        elif self._spec.sub_mode == "sunk":
             sunk_actions = self._plan_sunk(kube=kube, namespace=namespace)
             for entry in sunk_actions:
                 actions.append(entry)
@@ -669,6 +870,10 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
         # Refuse before touching the cluster rather than report resources
         # that were never created.
         self._reject_unimplemented_features()
+        if self._spec.sub_mode == "sunk":
+            # The SUNK settings decide where a token is sent (https unless
+            # opted out): check them even when validate was not called.
+            self._validate_sunk()
 
         kube = self._ensure_kubernetes_client(aspects=aspects)
         namespace = self._spec.namespace
@@ -686,8 +891,10 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                                            attributes={}))
 
         if self._spec.sub_mode == "sunk":
-            sunk_resources = self._apply_sunk(kube=kube, namespace=namespace,
-                                              run_id=run_id, aspects=aspects)
+            # _reject_unimplemented_features guarantees SunkSettings here.
+            sunk_resources = self._apply_sunk_cluster(
+                kube=kube, namespace=namespace, run_id=run_id,
+                aspects=aspects)
             for entry in sunk_resources:
                 created.append(entry)
         else:
@@ -784,11 +991,11 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
     def _apply_sunk(self, *, kube: KubernetesClient, namespace: str,
                     run_id: str, aspects: Any) -> List[ProvisionedResource]:
         """
-            Apply the Sunk Slurm-on-K8s manifest bundle.
+            Apply the LEGACY pre-D80 Sunk manifest bundle.
 
-            Dormant: :meth:`apply` refuses ``sub_mode='sunk'`` before it
-            gets here until the renderer and Slurm job submission are real
-            (D49).
+            Dormant and kept only because released tests pin it (D25):
+            :meth:`apply` uses :meth:`_apply_sunk_cluster`. The bundle is
+            not SUNK (see :class:`CwSunkRenderer`).
 
             Each rendered manifest is translated to its typed spec (see
             :func:`_sunk_typed_spec`) and applied, in render order, through
@@ -866,9 +1073,21 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
         kube = self._ensure_kubernetes_client(aspects=aspects)
         namespace = self._spec.namespace
 
+        # The SUNK steps are swept (every step attempted, failures raised at
+        # the end) so a SunkCluster that is slow to go away still lets the
+        # Secret and job record be removed.
+        sweep = DestroySweep(venue_name=self._venue.name)
+        sunk_gone = True
+
         # Reverse-order delete. The interop primitives treat an absent
         # resource as success (idempotent delete).
         if self._spec.sub_mode == "sunk":
+            if self._spec.sunk is not None:
+                sunk_gone = self._destroy_sunk_cluster(
+                    kube=kube, namespace=namespace, run_id=self._spec.run_id,
+                    aspects=aspects, sweep=sweep)
+            # The legacy names are still checked: an object of that name is
+            # deleted only when it carries this run's label.
             self._destroy_sunk(kube=kube, namespace=namespace,
                                run_id=self._spec.run_id)
         else:
@@ -901,17 +1120,23 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
             hostnames=vpn_hostnames, aspects=aspects)
 
         # The namespace is removed only when it is owned by this run.
-        # An absent namespace is already destroyed.
+        # An absent namespace is already destroyed. While the SunkCluster is
+        # still being torn down its namespace stays (the operators finalize
+        # objects in it); the sweep failure below reports why.
         ns_info = _get_or_none(
             getter=lambda: kube.namespaces.get(name=namespace))
 
-        if ns_info is not None:
+        if ns_info is not None and sunk_gone is True:
             ns_labels = getattr(ns_info, "labels", None)
             if ns_labels is not None:
                 owned = ns_labels.get(RUN_ID_LABEL, None) == self._spec.run_id
                 if owned is True:
                     kube.namespaces.delete(name=namespace)
+        elif ns_info is not None:
+            logger.warning("Namespace %s kept: its SunkCluster is not gone "
+                           "yet.", namespace)
 
+        sweep.raise_if_failed()
         return
 
     def _delete_if_owned(self, *, primitive: Any, name: str, namespace: str,
@@ -1052,6 +1277,13 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                 kind="DaemonSet", name=ds_info.name,
                 venue_id=ds_info.name, attributes={}))
 
+        if self._spec.sub_mode == "sunk" and self._spec.sunk is not None:
+            sunk_entries = self._inventory_sunk_cluster(
+                kube=kube, namespace=namespace,
+                label_selector=label_selector, aspects=aspects)
+            for entry in sunk_entries:
+                rtnval.append(entry)
+
         services = kube.services.list(namespace=namespace,
                                       label_selector=label_selector)
         for svc_info in services:
@@ -1064,6 +1296,1016 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                 venue_id=svc_info.name, attributes=attributes))
 
         self._persist_inventory(resources=rtnval)
+
+        return rtnval
+
+    # ------------------------------------------------------------------
+    # SUNK Self-Service (sub_mode="sunk" with SunkSettings, D80)
+    # ------------------------------------------------------------------
+
+    def _sunk_api(self, *, kube: Any) -> CwSunkKubeApi:
+        """
+            Build the SunkCluster / Secret API over the client's REST
+            client.
+
+            :param kube: The :class:`KubernetesClient`.
+
+            :returns: A :class:`CwSunkKubeApi`.
+
+            :raises: :class:`CwKubeconfigError` when the client exposes no
+                REST client.
+        """
+        api_client = getattr(kube, "api_client", None)
+        if api_client is None or not hasattr(api_client, "request"):
+            err_msg_lines = ["The Kubernetes client exposes no REST client "
+                             "(api_client.request)."]
+            err_msg_lines.append("The SUNK sub-mode needs interop-kubernetes' "
+                                 "KubernetesClient to create the SunkCluster "
+                                 "and its Secret.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwKubeconfigError(err_msg)
+        rtnval = CwSunkKubeApi(api_client=api_client)
+        return rtnval
+
+    def _plan_sunk_cluster(self, *, kube: KubernetesClient, namespace: str,
+                           aspects: Any) -> List[PlannedAction]:
+        """
+            Plan the SUNK Self-Service resources: the SCIM Secret (when a
+            token is set), the SunkCluster, the run's job record ConfigMap
+            and one SlurmJob per job.
+
+            Objects of the run's names that are not labelled for it are a
+            :class:`CwConflictError`, exactly as apply would raise. A
+            SlurmJob is SKIP when the run's job record holds it, or when the
+            run's SunkCluster is Ready and slurmrestd lists it; otherwise it
+            is CREATE (pending). slurmrestd and the cluster's JWT signing
+            key are touched only for the run's own Ready SunkCluster.
+
+            :param kube: The :class:`KubernetesClient`.
+            :param namespace: The target namespace.
+            :param aspects: The plan aspects.
+
+            :returns: A list of :class:`PlannedAction` entries.
+
+            :raises: :class:`CwConflictError`.
+        """
+        self._validate_sunk()
+
+        settings = self._spec.sunk
+        run_id = self._spec.run_id
+        sunk_aspects = _sunk_aspects(aspects)
+        api = self._sunk_api(kube=kube)
+        actions: List[PlannedAction] = []
+
+        if settings.scim_token is not None:
+            secret_name = scim_secret_name(cluster_name=settings.cluster_name)
+            secret = api.get_secret_metadata(name=secret_name,
+                                             namespace=namespace,
+                                             aspects=sunk_aspects)
+            if secret is not None:
+                self._check_secret_owner(metadata=secret, namespace=namespace,
+                                         run_id=run_id)
+            intent = PlannedActionIntent.SKIP if secret is not None \
+                else PlannedActionIntent.CREATE
+            actions.append(PlannedAction(intent=intent,
+                                         resource_kind="Secret",
+                                         resource_name=secret_name))
+
+        cluster = api.get_sunk_cluster(name=settings.cluster_name,
+                                       namespace=namespace,
+                                       aspects=sunk_aspects)
+        if cluster is not None and _is_deleting(cluster) is True:
+            # apply waits for it to go away and creates a new one.
+            cluster = None
+        if cluster is not None:
+            self._check_cluster_owner(obj=cluster, namespace=namespace,
+                                      run_id=run_id)
+        else:
+            self._check_no_other_active(api=api, namespace=namespace,
+                                        aspects=sunk_aspects)
+        intent = PlannedActionIntent.SKIP if cluster is not None \
+            else PlannedActionIntent.CREATE
+        actions.append(PlannedAction(intent=intent,
+                                     resource_kind="SunkCluster",
+                                     resource_name=settings.cluster_name))
+
+        if len(self._spec.jobs) == 0:
+            return actions
+
+        record_name = self._job_record_name()
+        recorded, record_obj = self._read_job_record(api=api,
+                                                     namespace=namespace,
+                                                     aspects=sunk_aspects)
+        intent = PlannedActionIntent.SKIP if record_obj is not None \
+            else PlannedActionIntent.CREATE
+        actions.append(PlannedAction(intent=intent, resource_kind="ConfigMap",
+                                     resource_name=record_name))
+
+        listed: Dict[str, Dict[str, Any]] = {}
+        unrecorded = [job for job in self._spec.jobs
+                      if job.name not in recorded]
+        if len(unrecorded) > 0 and cluster is not None \
+                and _is_ready(cluster) is True:
+            client = self._slurm_client(api=api, namespace=namespace,
+                                        aspects=sunk_aspects)
+            try:
+                listed = self._existing_run_jobs(
+                    jobs=client.list_jobs(aspects=sunk_aspects))
+            finally:
+                client.close()
+
+        for job in self._spec.jobs:
+            known = job.name in recorded or job.name in listed
+            intent = PlannedActionIntent.SKIP if known \
+                else PlannedActionIntent.CREATE
+            actions.append(PlannedAction(intent=intent,
+                                         resource_kind="SlurmJob",
+                                         resource_name=job.name))
+
+        return actions
+
+    def _apply_sunk_cluster(self, *, kube: KubernetesClient, namespace: str,
+                            run_id: str,
+                            aspects: Any) -> List[ProvisionedResource]:
+        """
+            Apply SUNK Self-Service and submit the spec's jobs.
+
+            1. The SCIM token Secret ``<cluster>-nsscache-scim-secret``
+               (only when a token is set), labelled for the run.
+            2. The ``SunkCluster`` custom resource, labelled for the run,
+               after checking that no other SunkCluster is active in the
+               cluster ("Only one SunkCluster can be active in a cluster at
+               a time", Create a SUNK Self-Service cluster). A SunkCluster
+               of the run that is being deleted is waited out first.
+            3. Wait until its ``Ready`` condition is ``True``.
+            4. Submit each job through slurmrestd once. The submitted job
+               ids are recorded in the run-labelled ConfigMap
+               ``<cluster>-ccai-slurm-jobs``; a job the record holds is
+               never submitted again, whatever slurmctld still lists
+               (slurmctld forgets finished jobs after ``MinJobAge``).
+
+            Existing objects that carry this run's label are reused as they
+            are (not updated); same-named objects without it are a
+            :class:`CwConflictError`, never adopted or overwritten.
+
+            :param kube: The :class:`KubernetesClient`.
+            :param namespace: The target namespace.
+            :param run_id: The ccai run identifier.
+            :param aspects: The apply aspects. An :class:`AspectsKubernetes`
+                sets the request timeout, the readiness wait
+                (``completion_timeout`` / ``completion_interval``) and read
+                retries (``max_attempts``); otherwise
+                :data:`DEFAULT_SUNK_ASPECTS` applies.
+
+            :returns: The Secret, SunkCluster and SlurmJob resources (plus
+                the job record ConfigMap when jobs are declared).
+
+            :raises: :class:`CwConflictError`, :class:`CwSunkClusterError`,
+                :class:`CwSunkTimeoutError`, :class:`CwSlurmSubmitError`.
+        """
+        settings = self._spec.sunk
+        sunk_aspects = _sunk_aspects(aspects)
+        api = self._sunk_api(kube=kube)
+
+        created: List[ProvisionedResource] = []
+
+        if settings.scim_token is not None:
+            created.append(self._ensure_scim_secret(
+                api=api, namespace=namespace, run_id=run_id,
+                aspects=sunk_aspects))
+
+        created.append(self._ensure_sunk_cluster(api=api, namespace=namespace,
+                                                 run_id=run_id,
+                                                 aspects=sunk_aspects))
+
+        if len(self._spec.jobs) > 0:
+            # Check the record's ownership before waiting, so a conflict is
+            # reported at once rather than after the readiness wait.
+            self._read_job_record(api=api, namespace=namespace,
+                                  aspects=sunk_aspects)
+
+        self._wait_for_sunk_ready(api=api, namespace=namespace,
+                                  aspects=sunk_aspects)
+
+        if len(self._spec.jobs) > 0:
+            job_resources = self._submit_slurm_jobs(api=api,
+                                                    namespace=namespace,
+                                                    run_id=run_id,
+                                                    aspects=sunk_aspects)
+            for entry in job_resources:
+                created.append(entry)
+
+        return created
+
+    # ------------------------------------------------- ownership checks
+
+    def _check_secret_owner(self, *, metadata: Dict[str, Any],
+                            namespace: str, run_id: str) -> None:
+        """
+            Refuse a SCIM Secret not labelled for the run.
+
+            :param metadata: The Secret's metadata.
+            :param namespace: The namespace.
+            :param run_id: The ccai run identifier.
+
+            :raises: :class:`CwConflictError`.
+        """
+        if _labels_of(metadata).get(RUN_ID_LABEL, None) == run_id:
+            return
+        name = scim_secret_name(cluster_name=self._spec.sunk.cluster_name)
+        err_msg_lines = ["A Secret with the SCIM token Secret's name "
+                         "exists and is not labelled for this run; it "
+                         "is not overwritten."]
+        err_msg_lines.append("SECRET: {}/{}".format(namespace, name))
+        err_msg_lines.append("RUN: {}".format(run_id))
+        err_msg_lines.append("Remove scim_token from the SunkSettings to "
+                             "keep the existing Secret, or delete it.")
+        err_msg = os.linesep.join(err_msg_lines)
+        raise CwConflictError(err_msg)
+
+    def _check_cluster_owner(self, *, obj: Optional[Dict[str, Any]],
+                             namespace: str, run_id: str) -> None:
+        """
+            Refuse a SunkCluster of the run's name not labelled for it.
+
+            :param obj: The SunkCluster (``None`` counts as foreign: it
+                vanished during a create race).
+            :param namespace: The namespace.
+            :param run_id: The ccai run identifier.
+
+            :raises: :class:`CwConflictError`.
+        """
+        if _labels_of(obj).get(RUN_ID_LABEL, None) == run_id:
+            return
+        err_msg_lines = ["A SunkCluster of that name exists and is not "
+                         "labelled for this run; it is not adopted."]
+        err_msg_lines.append("SUNKCLUSTER: {}/{}".format(
+            namespace, self._spec.sunk.cluster_name))
+        err_msg_lines.append("RUN: {}".format(run_id))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise CwConflictError(err_msg)
+
+    def _check_no_other_active(self, *, api: CwSunkKubeApi, namespace: str,
+                               aspects: AspectsKubernetes) -> None:
+        """
+            Refuse when another SunkCluster is active in the CKS cluster.
+            SunkClusters being deleted (``deletionTimestamp`` set) do not
+            count.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The run's namespace.
+            :param aspects: The SUNK aspects.
+
+            :raises: :class:`CwSunkClusterError` when the SunkCluster API is
+                not served (404); :class:`CwConflictError`.
+        """
+        name = self._spec.sunk.cluster_name
+        listed: Optional[List[Dict[str, Any]]] = None
+        try:
+            listed = api.list_sunk_clusters(aspects=aspects)
+        except Exception as list_error:
+            if _api_status(list_error) != 404:
+                raise
+        if listed is None:
+            # Raised outside the except block (no chained context).
+            err_msg_lines = ["The SunkCluster API is not served by the "
+                             "CKS cluster (404)."]
+            err_msg_lines.append("CLUSTER: {}".format(self._spec.cluster_id))
+            err_msg_lines.append("CoreWeave installs the "
+                                 "sunkclusters.sunk.coreweave.com CRD on "
+                                 "CKS clusters; if it is missing, contact "
+                                 "CoreWeave Support.")
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwSunkClusterError(err_msg)
+
+        others = []
+        for item in listed:
+            meta = item.get("metadata", None) or {}
+            if _is_deleting(item) is True:
+                continue
+            if (meta.get("name", None), meta.get("namespace", None)) \
+                    != (name, namespace):
+                others.append("{}/{}".format(meta.get("namespace", ""),
+                                             meta.get("name", "")))
+        if len(others) > 0:
+            err_msg_lines = ["Another SunkCluster is active in the CKS "
+                             "cluster; SUNK Self-Service allows one at "
+                             "a time."]
+            err_msg_lines.append("CLUSTER: {}".format(self._spec.cluster_id))
+            err_msg_lines.append("EXISTING: {}".format(
+                ", ".join(sorted(others))))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwConflictError(err_msg)
+        return
+
+    # ------------------------------------------------- Secret / cluster
+
+    def _ensure_scim_secret(self, *, api: CwSunkKubeApi, namespace: str,
+                            run_id: str,
+                            aspects: AspectsKubernetes) -> ProvisionedResource:
+        """
+            Create the SCIM token Secret unless the run already has it.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The target namespace.
+            :param run_id: The ccai run identifier.
+            :param aspects: The SUNK aspects.
+
+            :returns: The Secret's :class:`ProvisionedResource` (no data).
+
+            :raises: :class:`CwConflictError` when a same-named Secret not
+                labelled for this run exists.
+        """
+        settings = self._spec.sunk
+        name = scim_secret_name(cluster_name=settings.cluster_name)
+
+        metadata = api.get_secret_metadata(name=name, namespace=namespace,
+                                           aspects=aspects)
+        if metadata is None:
+            manifest = self._sunk.render_scim_secret(settings=settings,
+                                                     namespace=namespace,
+                                                     run_id=run_id)
+            raced = False
+            try:
+                api.create_secret(manifest=manifest, namespace=namespace,
+                                  aspects=aspects)
+                logger.info("Created Secret %s/%s for run %s.", namespace,
+                            name, run_id)
+            except Exception as create_error:
+                if _api_status(create_error) != 409:
+                    raise
+                raced = True
+            # The manifest holds the token: drop it now.
+            manifest = None
+            if raced is True:
+                metadata = api.get_secret_metadata(name=name,
+                                                   namespace=namespace,
+                                                   aspects=aspects)
+            else:
+                metadata = {"labels": {RUN_ID_LABEL: run_id}}
+
+        self._check_secret_owner(metadata=metadata or {}, namespace=namespace,
+                                 run_id=run_id)
+
+        rtnval = ProvisionedResource(kind="Secret", name=name,
+                                     venue_id="{}/{}".format(namespace, name),
+                                     attributes={"sub_mode": "sunk"})
+        return rtnval
+
+    def _ensure_sunk_cluster(self, *, api: CwSunkKubeApi, namespace: str,
+                             run_id: str,
+                             aspects: AspectsKubernetes) -> ProvisionedResource:
+        """
+            Create the SunkCluster unless the run already has it.
+
+            A SunkCluster of the run's name that is being deleted is waited
+            out (``completion_timeout``) before a new one is created.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The target namespace.
+            :param run_id: The ccai run identifier.
+            :param aspects: The SUNK aspects.
+
+            :returns: The SunkCluster's :class:`ProvisionedResource`.
+
+            :raises: :class:`CwConflictError` when a same-named SunkCluster
+                not labelled for this run exists, or another SunkCluster is
+                active in the cluster; :class:`CwSunkTimeoutError` when a
+                deleting one does not go away in time.
+        """
+        settings = self._spec.sunk
+        name = settings.cluster_name
+
+        existing = api.get_sunk_cluster(name=name, namespace=namespace,
+                                        aspects=aspects)
+        if existing is not None and _is_deleting(existing) is True:
+            self._check_cluster_owner(obj=existing, namespace=namespace,
+                                      run_id=run_id)
+            self._wait_for_sunk_gone(api=api, namespace=namespace,
+                                     aspects=aspects)
+            existing = None
+
+        if existing is None:
+            self._check_no_other_active(api=api, namespace=namespace,
+                                        aspects=aspects)
+
+            manifest = self._sunk.render_sunk_cluster(settings=settings,
+                                                      namespace=namespace,
+                                                      run_id=run_id)
+            raced = False
+            try:
+                api.create_sunk_cluster(manifest=manifest,
+                                        namespace=namespace, aspects=aspects)
+                logger.info("Created SunkCluster %s/%s for run %s.",
+                            namespace, name, run_id)
+            except Exception as create_error:
+                if _api_status(create_error) != 409:
+                    raise
+                raced = True
+            if raced is True:
+                # Created by someone else between the read and the create:
+                # its labels decide below.
+                existing = api.get_sunk_cluster(name=name,
+                                                namespace=namespace,
+                                                aspects=aspects)
+            else:
+                existing = manifest
+
+        self._check_cluster_owner(obj=existing, namespace=namespace,
+                                  run_id=run_id)
+
+        rtnval = ProvisionedResource(kind="SunkCluster", name=name,
+                                     venue_id="{}/{}".format(namespace, name),
+                                     attributes={"sub_mode": "sunk"})
+        return rtnval
+
+    def _wait_for_sunk_ready(self, *, api: CwSunkKubeApi, namespace: str,
+                             aspects: AspectsKubernetes) -> Dict[str, Any]:
+        """
+            Poll the SunkCluster until its aggregate ``Ready`` condition is
+            ``True`` (SunkCluster reference, "Status conditions").
+
+            Only the documented failure fails at once: ``ValidationSucceeded``
+            with ``reason: Error`` ("When it doesn't, the reason is Error and
+            the message gives the cause"); the operator does not reconcile
+            such a cluster. Every other state, ``ValidationSucceeded`` False
+            while reconciling and other conditions in ``Error`` (quota,
+            storage) included, is waited on and reported in the timeout
+            error.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The target namespace.
+            :param aspects: ``completion_timeout`` bounds the wait and
+                ``completion_interval`` spaces the polls.
+
+            :returns: The ready SunkCluster object.
+
+            :raises: :class:`CwSunkClusterError`, :class:`CwSunkTimeoutError`.
+        """
+        name = self._spec.sunk.cluster_name
+        timeout = float(aspects.completion_timeout)
+        interval = max(0.0, float(aspects.completion_interval))
+        deadline = time.monotonic() + timeout
+        logger.info("Waiting up to %ss for SunkCluster %s/%s to be Ready.",
+                    timeout, namespace, name)
+
+        pending: List[str] = []
+        while True:
+            obj = api.get_sunk_cluster(name=name, namespace=namespace,
+                                       aspects=aspects)
+            if obj is None or _is_deleting(obj) is True:
+                err_msg_lines = ["The SunkCluster disappeared or is being "
+                                 "deleted while provisioning waited for it."]
+                err_msg_lines.append("SUNKCLUSTER: {}/{}".format(namespace,
+                                                                  name))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise CwSunkClusterError(err_msg)
+
+            if _is_ready(obj) is True:
+                logger.info("SunkCluster %s/%s is Ready.", namespace, name)
+                rtnval = obj
+                return rtnval
+
+            conditions = _conditions_of(obj)
+            validation = conditions.get("ValidationSucceeded", None)
+            if validation is not None \
+                    and validation.get("reason", None) == "Error":
+                err_msg_lines = ["The SUNK operator refused the "
+                                 "SunkCluster."]
+                err_msg_lines.append("SUNKCLUSTER: {}/{}".format(namespace,
+                                                                  name))
+                err_msg_lines.append("ValidationSucceeded: {}".format(
+                    validation.get("message", "")))
+                err_msg = os.linesep.join(err_msg_lines)
+                raise CwSunkClusterError(err_msg)
+
+            pending = []
+            for cond_type in sorted(conditions.keys()):
+                condition = conditions[cond_type]
+                if str(condition.get("status", "")) != "True":
+                    pending.append("{} ({}): {}".format(
+                        cond_type, condition.get("reason", ""),
+                        condition.get("message", "")))
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(interval, remaining))
+
+        err_msg_lines = ["The SunkCluster did not become Ready in time."]
+        err_msg_lines.append("SUNKCLUSTER: {}/{}".format(namespace, name))
+        err_msg_lines.append("TIMEOUT: {}s (aspects.completion_timeout)".format(
+            timeout))
+        for line in pending:
+            err_msg_lines.append("- {}".format(line))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise CwSunkTimeoutError(err_msg)
+
+    def _wait_for_sunk_gone(self, *, api: CwSunkKubeApi, namespace: str,
+                            aspects: AspectsKubernetes) -> None:
+        """
+            Poll until the SunkCluster is gone (404).
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The target namespace.
+            :param aspects: ``completion_timeout`` bounds the wait and
+                ``completion_interval`` spaces the polls.
+
+            :returns: ``None``.
+
+            :raises: :class:`CwSunkTimeoutError` when it is still there.
+        """
+        name = self._spec.sunk.cluster_name
+        timeout = float(aspects.completion_timeout)
+        interval = max(0.0, float(aspects.completion_interval))
+        deadline = time.monotonic() + timeout
+
+        while True:
+            obj = api.get_sunk_cluster(name=name, namespace=namespace,
+                                       aspects=aspects)
+            if obj is None:
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(interval, remaining))
+
+        err_msg_lines = ["The SunkCluster was not gone in time after its "
+                         "deletion."]
+        err_msg_lines.append("SUNKCLUSTER: {}/{}".format(namespace, name))
+        err_msg_lines.append("TIMEOUT: {}s (aspects.completion_timeout)".format(
+            timeout))
+        err_msg = os.linesep.join(err_msg_lines)
+        raise CwSunkTimeoutError(err_msg)
+
+    # ------------------------------------------------------- Slurm jobs
+
+    def _slurm_client(self, *, api: CwSunkKubeApi, namespace: str,
+                      aspects: AspectsKubernetes) -> SlurmRestClient:
+        """
+            Build the slurmrestd client with the run's token: the caller's
+            ``jwt_token``, or an HS256 token minted from the cluster's JWT
+            signing key (Secret ``jwt_secret_name``, key ``jwt.key``, in the
+            SunkCluster namespace). Callers only use it for the run's own
+            SunkCluster.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The SunkCluster namespace.
+            :param aspects: The SUNK aspects.
+
+            :returns: A :class:`SlurmRestClient`.
+
+            :raises: :class:`CwSlurmSubmitError` when the signing key cannot
+                be read or the token is malformed.
+        """
+        settings = self._spec.sunk
+        token = settings.jwt_token
+        if token is None:
+            secret_name = settings.effective_jwt_secret_name
+            key: Optional[bytes] = None
+            missing: Optional[str] = None
+            try:
+                key = api.read_secret_value(name=secret_name,
+                                            namespace=namespace,
+                                            key=_JWT_SECRET_KEY,
+                                            aspects=aspects)
+            except LookupError as lookup_error:
+                missing = str(lookup_error)
+            if missing is not None:
+                err_msg_lines = ["No Slurm token: the JWT signing key could "
+                                 "not be read."]
+                err_msg_lines.append(missing)
+                err_msg_lines.append("Set SunkSettings.jwt_secret_name to the "
+                                     "Secret holding jwt.key, or pass "
+                                     "jwt_token.")
+                err_msg = os.linesep.join(err_msg_lines)
+                raise CwSlurmSubmitError(err_msg)
+            token = mint_slurm_jwt(signing_key=key, user=settings.slurm_user,
+                                   lifespan_seconds=settings.jwt_lifespan_seconds,
+                                   now=int(time.time()))
+            key = None
+
+        # SlurmRestClient refuses a token that is not a compact JWT.
+        rtnval = SlurmRestClient(base_url=settings.restd_url,
+                                 api_version=settings.rest_api_version,
+                                 user=settings.slurm_user, token=token,
+                                 session=self._slurm_rest_session)
+        return rtnval
+
+    def _existing_run_jobs(self, *, jobs: List[Dict[str, Any]]
+                           ) -> Dict[str, Dict[str, Any]]:
+        """
+            The listed jobs of this run, by job name (``comment`` is the
+            run-id marker).
+
+            :param jobs: The ``jobs[]`` records slurmctld lists.
+
+            :returns: ``job name -> job record``.
+        """
+        marker = "{}{}".format(SLURM_JOB_COMMENT_PREFIX, self._spec.run_id)
+        rtnval: Dict[str, Dict[str, Any]] = {}
+        for job in jobs:
+            if job_comment(job) == marker and "name" in job:
+                rtnval[str(job["name"])] = job
+        return rtnval
+
+    def _job_record_name(self) -> str:
+        """
+            The name of the run's job record ConfigMap.
+
+            :returns: ``<cluster>-ccai-slurm-jobs``.
+        """
+        rtnval = "{}{}".format(self._spec.sunk.cluster_name,
+                               _JOB_RECORD_SUFFIX)
+        return rtnval
+
+    def _read_job_record(self, *, api: CwSunkKubeApi, namespace: str,
+                         aspects: AspectsKubernetes) -> Any:
+        """
+            Read the run's job record.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The namespace.
+            :param aspects: The SUNK aspects.
+
+            :returns: ``(job name -> job id, ConfigMap or None)``.
+
+            :raises: :class:`CwConflictError` when a ConfigMap of that name
+                is not labelled for the run or its record is unreadable.
+        """
+        name = self._job_record_name()
+        obj = api.get_configmap(name=name, namespace=namespace,
+                                aspects=aspects)
+        if obj is None:
+            rtnval = ({}, None)
+            return rtnval
+
+        recorded: Optional[Dict[str, int]] = None
+        if _labels_of(obj).get(RUN_ID_LABEL, None) == self._spec.run_id:
+            text = (obj.get("data", None) or {}).get(_JOB_RECORD_KEY, None)
+            try:
+                payload = json.loads(text) if text is not None else {}
+                jobs = payload.get("jobs", {}) if isinstance(payload, dict) \
+                    else None
+                if isinstance(jobs, dict) and all(
+                        isinstance(v, int) for v in jobs.values()):
+                    recorded = {str(k): int(v) for k, v in jobs.items()}
+            except (TypeError, ValueError):
+                recorded = None
+
+        if recorded is None:
+            err_msg_lines = ["The Slurm job record ConfigMap is not this "
+                             "run's or cannot be read; no job is submitted "
+                             "(it could be submitted twice)."]
+            err_msg_lines.append("CONFIGMAP: {}/{}".format(namespace, name))
+            err_msg_lines.append("RUN: {}".format(self._spec.run_id))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwConflictError(err_msg)
+
+        rtnval = (recorded, obj)
+        return rtnval
+
+    def _write_job_record(self, *, api: CwSunkKubeApi, namespace: str,
+                          recorded: Dict[str, int],
+                          current: Optional[Dict[str, Any]],
+                          aspects: AspectsKubernetes) -> None:
+        """
+            Create or replace the run's job record.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The namespace.
+            :param recorded: ``job name -> job id``.
+            :param current: The ConfigMap as last read/written, or ``None``.
+            :param aspects: The SUNK aspects.
+
+            :returns: ``None``.
+        """
+        payload = json.dumps({"run_id": self._spec.run_id,
+                              "jobs": dict(sorted(recorded.items()))},
+                             sort_keys=True)
+        metadata: Dict[str, Any] = {
+            "name": self._job_record_name(), "namespace": namespace,
+            "labels": {RUN_ID_LABEL: self._spec.run_id}}
+        if current is not None:
+            version = (current.get("metadata", None) or {}).get(
+                "resourceVersion", None)
+            if version is not None:
+                metadata["resourceVersion"] = version
+        manifest = {"apiVersion": "v1", "kind": "ConfigMap",
+                    "metadata": metadata, "data": {_JOB_RECORD_KEY: payload}}
+        if current is None:
+            api.create_configmap(manifest=manifest, namespace=namespace,
+                                 aspects=aspects)
+        else:
+            api.replace_configmap(manifest=manifest, namespace=namespace,
+                                  aspects=aspects)
+        return
+
+    def _submit_slurm_jobs(self, *, api: CwSunkKubeApi, namespace: str,
+                           run_id: str,
+                           aspects: AspectsKubernetes
+                           ) -> List[ProvisionedResource]:
+        """
+            Submit the spec's jobs through slurmrestd and report their ids
+            and states.
+
+            A job is submitted only when neither the run's job record nor
+            slurmctld (run-id comment) knows it; each submission is recorded
+            at once, so a failure later in the loop keeps the record.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The SunkCluster namespace.
+            :param run_id: The ccai run identifier.
+            :param aspects: The SUNK aspects.
+
+            :returns: The job record ConfigMap and one ``SlurmJob`` resource
+                per job (``venue_id`` is the Slurm job id; attributes
+                ``job_id``, ``job_state`` (empty once slurmctld forgot the
+                job), ``submitted``).
+
+            :raises: :class:`CwSlurmSubmitError` (jobs submitted before the
+                failure stay submitted and recorded; destroy removes the
+                cluster); :class:`CwConflictError` for a foreign record.
+        """
+        recorded, record_obj = self._read_job_record(api=api,
+                                                     namespace=namespace,
+                                                     aspects=aspects)
+        client = self._slurm_client(api=api, namespace=namespace,
+                                    aspects=aspects)
+        try:
+            rtnval = self._submit_with(api=api, client=client,
+                                       namespace=namespace, run_id=run_id,
+                                       recorded=recorded,
+                                       record_obj=record_obj, aspects=aspects)
+        finally:
+            client.close()
+        return rtnval
+
+    def _submit_with(self, *, api: CwSunkKubeApi, client: SlurmRestClient,
+                     namespace: str, run_id: str, recorded: Dict[str, int],
+                     record_obj: Optional[Dict[str, Any]],
+                     aspects: AspectsKubernetes) -> List[ProvisionedResource]:
+        """
+            Submit the spec's jobs with a ready client (see
+            :meth:`_submit_slurm_jobs`).
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param client: The :class:`SlurmRestClient`.
+            :param namespace: The namespace.
+            :param run_id: The ccai run identifier.
+            :param recorded: ``job name -> job id`` from the record.
+            :param record_obj: The record ConfigMap, or ``None``.
+            :param aspects: The SUNK aspects.
+
+            :returns: The record ConfigMap and the ``SlurmJob`` resources.
+        """
+        settings = self._spec.sunk
+        listed_jobs = client.list_jobs(aspects=aspects)
+        by_id = {}
+        for listed in listed_jobs:
+            if isinstance(listed.get("job_id", None), int):
+                by_id[listed["job_id"]] = listed
+        by_name = self._existing_run_jobs(jobs=listed_jobs)
+
+        jobs_out: List[ProvisionedResource] = []
+        for job in self._spec.jobs:
+            submitted = False
+            if job.name in recorded:
+                job_id = recorded[job.name]
+                record = by_id.get(job_id, None)
+            elif job.name in by_name:
+                record = by_name[job.name]
+                job_id = int(record.get("job_id", 0))
+            else:
+                body = self._sunk.render_job_submission(job=job,
+                                                        settings=settings,
+                                                        run_id=run_id)
+                job_id = client.submit_job(body=body, aspects=aspects)
+                submitted = True
+                record = None
+
+            if job.name not in recorded:
+                recorded[job.name] = job_id
+                record_obj = self._record_or_fail(
+                    api=api, namespace=namespace, recorded=recorded,
+                    current=record_obj, job_name=job.name, job_id=job_id,
+                    aspects=aspects)
+
+            if submitted is True:
+                record = client.get_job(job_id=job_id, aspects=aspects)
+
+            states = job_states(record) if record is not None else []
+            jobs_out.append(ProvisionedResource(
+                kind="SlurmJob", name=job.name, venue_id=str(job_id),
+                attributes={"sub_mode": "sunk", "job_id": job_id,
+                            "job_state": states, "submitted": submitted,
+                            "listed_by_slurmctld": record is not None}))
+
+        record_name = self._job_record_name()
+        created: List[ProvisionedResource] = [ProvisionedResource(
+            kind="ConfigMap", name=record_name,
+            venue_id="{}/{}".format(namespace, record_name),
+            attributes={"sub_mode": "sunk"})]
+        for entry in jobs_out:
+            created.append(entry)
+        return created
+
+    def _record_or_fail(self, *, api: CwSunkKubeApi, namespace: str,
+                        recorded: Dict[str, int],
+                        current: Optional[Dict[str, Any]], job_name: str,
+                        job_id: int,
+                        aspects: AspectsKubernetes) -> Dict[str, Any]:
+        """
+            Write the job record after a submission; a failure names the
+            submitted job so it is not lost.
+
+            :param api: The :class:`CwSunkKubeApi`.
+            :param namespace: The namespace.
+            :param recorded: ``job name -> job id`` including the new job.
+            :param current: The record ConfigMap, or ``None``.
+            :param job_name: The job just recorded.
+            :param job_id: Its Slurm job id.
+            :param aspects: The SUNK aspects.
+
+            :returns: The record ConfigMap as now stored.
+
+            :raises: :class:`CwSlurmSubmitError` when the write fails.
+        """
+        failure: Optional[str] = None
+        try:
+            self._write_job_record(api=api, namespace=namespace,
+                                   recorded=recorded, current=current,
+                                   aspects=aspects)
+        except Exception as write_error:
+            failure = "{}: {}".format(type(write_error).__name__, write_error)
+        if failure is not None:
+            err_msg_lines = ["A Slurm job was submitted but could not be "
+                             "recorded; a re-apply within slurmctld's "
+                             "MinJobAge still finds it, later it could be "
+                             "submitted again."]
+            err_msg_lines.append("JOB: {} (Slurm job id {})".format(job_name,
+                                                                    job_id))
+            err_msg_lines.append("DETAIL: {}".format(failure))
+            err_msg = os.linesep.join(err_msg_lines)
+            raise CwSlurmSubmitError(err_msg)
+
+        rtnval = api.get_configmap(name=self._job_record_name(),
+                                   namespace=namespace, aspects=aspects)
+        if rtnval is None:
+            rtnval = {"metadata": {}}
+        return rtnval
+
+    # ---------------------------------------------------------- destroy
+
+    def _destroy_sunk_cluster(self, *, kube: KubernetesClient,
+                              namespace: str, run_id: str, aspects: Any,
+                              sweep: DestroySweep) -> bool:
+        """
+            Delete the SunkCluster, the job record and the SCIM Secret when
+            they carry this run's label; anything else of those names is
+            left alone (and named in a warning). Absent objects are already
+            destroyed. Each step is swept: a failure is recorded and the
+            other steps still run.
+
+            After deleting the SunkCluster, destroy polls until it is gone
+            (``completion_timeout`` / ``completion_interval``, D31); the
+            operators tear down its Node Pools, NodeSets, SlurmCluster and
+            the jobs in it meanwhile. A timeout is a sweep failure.
+
+            :param kube: The :class:`KubernetesClient`.
+            :param namespace: The target namespace.
+            :param run_id: The ccai run identifier.
+            :param aspects: The destroy aspects.
+            :param sweep: The destroy's :class:`DestroySweep`.
+
+            :returns: ``True`` unless the run's SunkCluster may still exist
+                (then the namespace must stay).
+        """
+        settings = self._spec.sunk
+        sunk_aspects = _sunk_aspects(aspects)
+        api = self._sunk_api(kube=kube)
+
+        def _cluster_step() -> None:
+            cluster = api.get_sunk_cluster(name=settings.cluster_name,
+                                           namespace=namespace,
+                                           aspects=sunk_aspects)
+            if cluster is None:
+                return
+            if _labels_of(cluster).get(RUN_ID_LABEL, None) != run_id:
+                logger.warning("SunkCluster %s/%s is not labelled for run "
+                               "%s; left in place.", namespace,
+                               settings.cluster_name, run_id)
+                return
+            if _is_deleting(cluster) is False:
+                api.delete_sunk_cluster(name=settings.cluster_name,
+                                        namespace=namespace,
+                                        aspects=sunk_aspects)
+                logger.info("Deleted SunkCluster %s/%s of run %s; waiting "
+                            "for it to be gone.", namespace,
+                            settings.cluster_name, run_id)
+            self._wait_for_sunk_gone(api=api, namespace=namespace,
+                                     aspects=sunk_aspects)
+            return
+
+        sunk_gone = sweep.attempt(
+            step="sunkcluster {}/{}".format(namespace, settings.cluster_name),
+            func=_cluster_step)
+
+        def _record_step() -> None:
+            name = self._job_record_name()
+            obj = api.get_configmap(name=name, namespace=namespace,
+                                    aspects=sunk_aspects)
+            if obj is None:
+                return
+            if _labels_of(obj).get(RUN_ID_LABEL, None) == run_id:
+                api.delete_configmap(name=name, namespace=namespace,
+                                     aspects=sunk_aspects)
+                logger.info("Deleted ConfigMap %s/%s of run %s.", namespace,
+                            name, run_id)
+            else:
+                logger.warning("ConfigMap %s/%s is not labelled for run %s; "
+                               "left in place.", namespace, name, run_id)
+            return
+
+        sweep.run(step="slurm job record", func=_record_step)
+
+        def _secret_step() -> None:
+            # Checked whether or not a token is set now: an earlier apply of
+            # the run may have created it.
+            secret_name = scim_secret_name(cluster_name=settings.cluster_name)
+            metadata = api.get_secret_metadata(name=secret_name,
+                                               namespace=namespace,
+                                               aspects=sunk_aspects)
+            if metadata is None:
+                return
+            if _labels_of(metadata).get(RUN_ID_LABEL, None) == run_id:
+                api.delete_secret(name=secret_name, namespace=namespace,
+                                  aspects=sunk_aspects)
+                logger.info("Deleted Secret %s/%s of run %s.", namespace,
+                            secret_name, run_id)
+            else:
+                logger.warning("Secret %s/%s is not labelled for run %s; "
+                               "left in place.", namespace, secret_name,
+                               run_id)
+            return
+
+        sweep.run(step="scim secret", func=_secret_step)
+
+        rtnval = sunk_gone
+        return rtnval
+
+    def _inventory_sunk_cluster(self, *, kube: KubernetesClient,
+                                namespace: str, label_selector: str,
+                                aspects: Any) -> List[ProvisionedResource]:
+        """
+            List the run's SunkCluster (with its Ready state), job record
+            ConfigMap and SCIM Secret.
+
+            :param kube: The :class:`KubernetesClient`.
+            :param namespace: The target namespace.
+            :param label_selector: The run-id label selector.
+            :param aspects: The inventory aspects.
+
+            :returns: The resources found.
+        """
+        settings = self._spec.sunk
+        sunk_aspects = _sunk_aspects(aspects)
+        api = self._sunk_api(kube=kube)
+        rtnval: List[ProvisionedResource] = []
+
+        for item in api.list_sunk_clusters(aspects=sunk_aspects,
+                                           namespace=namespace,
+                                           label_selector=label_selector):
+            meta = item.get("metadata", None) or {}
+            item_name = str(meta.get("name", ""))
+            ready = _conditions_of(item).get("Ready", {})
+            rtnval.append(ProvisionedResource(
+                kind="SunkCluster", name=item_name,
+                venue_id="{}/{}".format(namespace, item_name),
+                attributes={"ready": str(ready.get("status", "")) == "True",
+                            "reason": ready.get("reason", None),
+                            "deleting": _is_deleting(item)}))
+
+        record_name = self._job_record_name()
+        record = api.get_configmap(name=record_name, namespace=namespace,
+                                   aspects=sunk_aspects)
+        if record is not None and _labels_of(record).get(
+                RUN_ID_LABEL, None) == self._spec.run_id:
+            rtnval.append(ProvisionedResource(
+                kind="ConfigMap", name=record_name,
+                venue_id="{}/{}".format(namespace, record_name),
+                attributes={}))
+
+        secret_name = scim_secret_name(cluster_name=settings.cluster_name)
+        metadata = api.get_secret_metadata(name=secret_name,
+                                           namespace=namespace,
+                                           aspects=sunk_aspects)
+        if metadata is not None and _labels_of(metadata).get(
+                RUN_ID_LABEL, None) == self._spec.run_id:
+            rtnval.append(ProvisionedResource(
+                kind="Secret", name=secret_name,
+                venue_id="{}/{}".format(namespace, secret_name),
+                attributes={}))
 
         return rtnval
 

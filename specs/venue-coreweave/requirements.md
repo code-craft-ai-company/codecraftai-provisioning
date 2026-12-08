@@ -65,9 +65,22 @@ Every method on `CoreweaveWorkloadProvisioner` accepts `aspects: Aspects`.
    ensure → ServiceAccount/RoleBinding → Secret (for VPN auth keys, image
    pull) → PVC (shared-FS bindings) → Deployment/StatefulSet → Service →
    Ingress.
-2. WHEN `sub_mode="sunk"` is configured for a Slurm workload THE SYSTEM SHALL
-   render the Sunk Slurm-on-K8s manifest set and apply it via the K8s
-   interop.
+2. WHEN `sub_mode="sunk"` is configured with `SunkSettings` THE SYSTEM SHALL
+   create one SUNK Self-Service `SunkCluster` (`sunk.coreweave.com/v1alpha1`)
+   labelled with the run id (plus the run's `<cluster>-nsscache-scim-secret`
+   Secret when a SCIM token is given), wait for its `Ready` condition within
+   the aspects' `completion_timeout`, and submit every `WorkloadJob` as a
+   Slurm batch job through slurmrestd with a JWT, reporting each job id and
+   state. Submitted job ids are recorded in a run-labelled ConfigMap and a
+   recorded job is never submitted again; the submit request is never
+   retried. WHEN `sub_mode="sunk"` has no
+   `SunkSettings` THE SYSTEM SHALL refuse it at validate and apply (D80).
+2a. WHEN destroy runs for `sub_mode="sunk"` THE SYSTEM SHALL delete the
+   SunkCluster, the job record and the SCIM Secret only when they carry the
+   run's label, wait until the SunkCluster is gone within the aspects'
+   timeout (else report a sweep failure and keep the namespace),
+   treat absent objects as destroyed, and never log or report a token, key
+   or password.
 3. WHEN a workload carries `vpn_join` THE SYSTEM SHALL render the cloud-init
    snippet from [vpn-join-spec](../vpn-join-spec/design.md) and inject it
    either as a `tailscale up` container sidecar in each Pod template or as a

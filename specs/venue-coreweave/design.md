@@ -63,9 +63,8 @@ Call paths used by `apply`:
 - K8s interop, per resource: `get_namespace` / `create_namespace`,
   `apply_manifest(yaml_dict, aspects)` for ServiceAccount / Secret / PVC /
   Deployment / StatefulSet / Service / Ingress.
-- For Sunk Slurm-on-K8s: render the upstream Sunk manifests (Slurm
-  controller, slurmd DaemonSet, MySQL StatefulSet) and apply via the same
-  interop.
+- For SUNK (`sub_mode="sunk"` with `SunkSettings`, D80): see "SUNK
+  Self-Service" below.
 
 ---
 
@@ -83,7 +82,7 @@ Call paths used by `apply`:
 | `CloudImage` | container `image` field | family/version → image URL via resolver. |
 | `VPNJoinSpec` | sidecar `tailscale` container in Pod, OR subnet-router DaemonSet. |
 | Tags | K8s labels (sanitised) | round-trip identity for conformant inputs. |
-| `sub_mode="sunk"` | Sunk Slurm-on-K8s manifest bundle. |
+| `sub_mode="sunk"` + `SunkSettings` | SUNK Self-Service `SunkCluster` CR (+ run SCIM Secret); `WorkloadJob` → Slurm batch job via slurmrestd. |
 
 ---
 
@@ -96,7 +95,10 @@ source/packages/ccai/provisioning/venues/coreweave/
 ├── cwnodepoolselector.py        # accelerator → node pool selector
 ├── cwlabeltranslator.py
 ├── cwmanifestrenderer.py        # Deployment/Job/Service/Ingress YAML
-├── cwsunkrenderer.py            # Sunk Slurm-on-K8s manifest bundle
+├── cwsunkrenderer.py            # SunkCluster CR, SCIM Secret, Slurm job bodies
+├── cwsunksettings.py            # SunkSettings / SunkNodeGroup + validation
+├── cwsunkkubeapi.py             # SunkCluster + Secret calls (api_client.request)
+├── cwslurmrest.py               # slurmrestd client + HS256 JWT minting
 ├── cwvpnsidecar.py              # tailscale sidecar / subnet router renderer
 ├── cwplanbuilder.py
 ├── cwapplystages.py
@@ -104,6 +106,72 @@ source/packages/ccai/provisioning/venues/coreweave/
 ├── cwinventory.py
 └── cwerrors.py
 ```
+
+---
+
+## SUNK Self-Service (D80)
+
+Sources: SunkCluster reference
+(https://docs.coreweave.com/products/sunk/reference/sunkcluster-reference),
+Create a SUNK Self-Service cluster, Choose a SUNK operation mode, SUNK
+cluster lifecycle and reconciliation, Slurm parameter reference, SUNK 8.0
+release note (all under https://docs.coreweave.com/products/sunk/), Slurm
+REST API (https://slurm.schedmd.com/rest_api.html) and JWT
+(https://slurm.schedmd.com/jwt.html).
+
+- Mode: SUNK Self-Service, which CoreWeave recommends for a new cluster on
+  CKS. One `SunkCluster` custom resource is applied; CoreWeave's operators
+  create the Node Pools, NodeSets, `SlurmCluster`, accounting database
+  (`CWDBCluster`), munge and JWT secrets. SUNK Standard needs two Helm
+  charts and is out of scope (provisioning runs no Helm).
+- No database password is rendered or generated: in SUNK 8.x the operator
+  derives the accounting database credentials (`accounting.database.
+  existingSecret`: "For moco/cwdb: auto-derived if not set"), and
+  Self-Service has no field for one. The old in-venue bundle (MySQL
+  StatefulSet, "slurmctld" Deployment, "slurmd" DaemonSet) is not SUNK; it
+  is kept dormant only because released tests pin it (D25) and is proposed
+  for removal.
+- Apply: Namespace → optional `<cluster>-nsscache-scim-secret` (key
+  `nsscache-scim-auth-token`, run label) → refuse when another SunkCluster
+  is active in the cluster ("Only one SunkCluster can be active in a
+  cluster at a time") → create the SunkCluster (run label,
+  `spec.features.restd.enabled: true`) → poll `status.conditions` until
+  `Ready` is `True` (only `ValidationSucceeded` reason `Error` fails at once; timeout =
+  `completion_timeout`, poll = `completion_interval`, default
+  `DEFAULT_SUNK_ASPECTS` 3600 s / 30 s since a new cluster takes up to ~40
+  minutes) → submit jobs.
+- Job submission: `POST <restd_url>/slurm/<ver>/job/submit` with
+  `X-SLURM-USER-NAME` / `X-SLURM-USER-TOKEN` (default data_parser
+  `v0.0.44`, the version SUNK's own `rest.args` example pins). The token is
+  the caller's `jwt_token` or an HS256 JWT (`iat`, `exp`, `sun`) minted from
+  the cluster's signing key (Secret `jwt_secret_name`, default
+  `<cluster>-jwt-secret`, key `jwt.key`). Body: Pyxis `srun
+  --container-image=<image> <command>` script, `name`, `environment`,
+  `current_working_directory`, `nodes`, `tres_per_node=gres/gpu=N`,
+  `comment=codecraftai-run-id=<run>`. Each submitted id is recorded at once
+  in the run-labelled ConfigMap `<cluster>-ccai-slurm-jobs` (PUT with the
+  read resourceVersion); a re-apply never resubmits a recorded job, also
+  after slurmctld forgot it (MinJobAge); unrecorded jobs slurmctld lists
+  with the run's comment are adopted into the record. slurmrestd must be
+  exposed by the caller over https (it is an in-cluster Service).
+- Plan raises the same conflicts as apply and touches slurmrestd / the
+  signing key only for the run's own Ready SunkCluster. The submit is sent once; reads retry
+  connection failures up to `max_attempts`. `restd_url` must be https unless
+  `allow_insecure_http=True` (D2 opt-out).
+- SunkCluster and Secret calls go through `KubernetesClient.api_client.
+  request` (restclient-kubernetes) because interop-kubernetes 1.4.0 has no
+  Secret or custom-object primitive (proposed for interop-kubernetes).
+- Destroy: delete the SunkCluster, the job record and the SCIM Secret only
+  when labelled for the run (absent = destroyed; swept with DestroySweep);
+  poll the SunkCluster until 404 within `completion_timeout` (timeout = sweep
+  failure, namespace kept); the operator-owned JWT Secret is never touched.
+  SunkClusters with a deletionTimestamp are not "active"; apply waits out
+  the run's own deleting SunkCluster. Deleting the SunkCluster hands the teardown of its Node Pools and
+  the jobs in it to the operators.
+- Secrets: never logged, never in an error message, a plan, a result or a
+  repr; a Secret-create error drops the API response body; a slurmrestd
+  connection error is raised without the requests exception (whose request
+  holds the token).
 
 ---
 
@@ -125,7 +193,10 @@ freshness is re-checked at each call and re-minted if expired.
   catalog.
 - Property tests: idempotent apply, inverse destroy, label round-trip
   identity for conformant inputs.
-- Sunk Slurm branch tested separately — manifest bundle determinism by
-  content hash.
+- Sunk Slurm branch tested separately — legacy bundle determinism by
+  content hash; the SUNK Self-Service path (test_sunk_cluster.py) against a
+  fake Kubernetes REST client and a fake slurmrestd: render content, Secret
+  labelling, readiness timeout, submission success/failure, destroy and
+  secrets absent from logs/errors/results.
 - VPN sidecar vs. subnet-router rendering is table-driven.
 - Live runs gated by `RUN_LIVE_COREWEAVE=1` (incurs GPU charges).

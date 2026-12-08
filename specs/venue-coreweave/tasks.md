@@ -51,6 +51,17 @@
 - [x] 22. `test_vpn_sidecar_vs_subnet_router_branch`.
 - [x] 23. `test_validate_rejects_slurm_ray_nomad_without_sunk`.
 
+## SUNK Self-Service (D80)
+
+- [x] 26. `SunkSettings` / `SunkNodeGroup` with documented SunkCluster rules.
+- [x] 27. Render the `SunkCluster` CR and the run's SCIM token Secret.
+- [x] 28. Apply: ownership/one-cluster checks, readiness wait (Aspects),
+  slurmrestd submission with a JWT, job ids/states in the result.
+- [x] 29. Destroy and inventory of the SunkCluster and Secret.
+- [x] 30. `test_sunk_cluster.py` with fakes.
+- [ ] 31. Run against a real CoreWeave SUNK Self-Service cluster (needs an
+  account).
+
 ## Integration tests (gated)
 
 - [ ] 24. `RUN_LIVE_COREWEAVE=1` end-to-end against a sandbox project. (deferred: live-integration end-to-end test gated on real hardware/account)
