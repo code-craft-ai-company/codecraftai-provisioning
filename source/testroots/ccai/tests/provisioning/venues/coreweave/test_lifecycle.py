@@ -163,8 +163,8 @@ def test_validate_rejects_slurm_without_sunk():
 
 def test_validate_rejects_sunk_until_implemented():
     """
-        MYT-077 (D42 P4): ``sub_mode='sunk'`` is rejected at validate until
-        interop-kubernetes offers the DaemonSet apply the bundle needs.
+        ``sub_mode='sunk'`` without SunkSettings is rejected at validate:
+        there is no SUNK Self-Service cluster to create (D80, D81).
     """
     spec = make_spec(jobs=[make_gpu_job()], sub_mode="sunk")
     provisioner = make_provisioner(spec=spec, venue=make_slurm_venue())
@@ -353,8 +353,9 @@ def test_apply_is_idempotent():
 
 def test_apply_sunk_sub_mode_creates_nothing():
     """
-        MYT-077: ``sub_mode='sunk'`` apply refuses before touching the cluster
-        instead of reporting a bundle it never created.
+        ``sub_mode='sunk'`` apply without SunkSettings refuses before
+        touching the cluster instead of reporting resources it never
+        created (D80, D81).
     """
     kube = MockKubernetesClient()
     spec = make_spec(jobs=[make_gpu_job()], sub_mode="sunk")
@@ -480,37 +481,26 @@ class _SpecStub:
 
 def test_destroy_sunk_tears_down_the_bundle():
     """
-        Regression for PV-H6: a ``sub_mode='sunk'`` destroy tears down every
-        manifest in the rendered Sunk bundle through the Kubernetes
-        primitives, leaving the cluster clean. The seeded objects carry this
-        run's run-id label: destroy deletes only those (MYT-077, D49).
+        Regression for PV-H6, kept for the upgrade path (D81): a
+        ``sub_mode='sunk'`` destroy deletes the objects a pre-1.8.0 release
+        applied for the run (``sunk-mysql`` StatefulSet, ``sunk-slurmctld``
+        Deployment, ``sunk-slurmd`` DaemonSet, labelled with its run id),
+        leaving the cluster clean (MYT-077, D49).
     """
     kube = MockKubernetesClient()
     spec = make_spec(jobs=[make_gpu_job()], sub_mode="sunk")
     provisioner = make_provisioner(spec=spec, venue=make_slurm_venue(),
                                    kubernetes_client=kube)
 
-    # Re-render the bundle and seed the cluster store so destroy has
-    # something concrete to tear down.
-    from ccai.provisioning.venues.coreweave.cwsunkrenderer import (
-        CwSunkRenderer
-    )
-    bundle = CwSunkRenderer().render(namespace="default",
-                                     run_id=spec.run_id,
-                                     workload_names=["trainer"])
+    # Seed what a pre-1.8.0 apply left behind.
     seeded = []
-    for manifest in bundle:
-        kind = manifest["kind"]
-        name = manifest["metadata"]["name"]
-        primitive = {"StatefulSet": kube.statefulsets,
-                     "Deployment": kube.deployments,
-                     "DaemonSet": kube.daemonsets}.get(kind, None)
-        if primitive is not None:
-            primitive.apply(spec=_SpecStub(
-                name=name, labels={RUN_ID_LABEL: spec.run_id}),
-                namespace="default")
-            seeded.append((primitive, name))
-    assert len(seeded) > 0
+    for primitive, name in ((kube.statefulsets, "sunk-mysql"),
+                            (kube.deployments, "sunk-slurmctld"),
+                            (kube.daemonsets, "sunk-slurmd")):
+        primitive.apply(spec=_SpecStub(
+            name=name, labels={RUN_ID_LABEL: spec.run_id}),
+            namespace="default")
+        seeded.append((primitive, name))
 
     provisioner.destroy(aspects=_Confirm())
 

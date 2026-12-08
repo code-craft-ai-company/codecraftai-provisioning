@@ -440,14 +440,14 @@ pymongo = ["pymongo (>=4.13.2,<5.0.0)"]
 
 [[package]]
 name = "codecraftai-credentials"
-version = "1.3.0"
+version = "1.6.0"
 description = "Code Craft AI - Credentials Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_credentials-1.3.0-py3-none-any.whl", hash = "sha256:eab233d25d4971a9c85f49670bd053999d0629de21e11d783c3129d446d39986"},
-    {file = "codecraftai_credentials-1.3.0.tar.gz", hash = "sha256:41483fcfd90d8d8d5b77199742ef485f69c38a0d8642f479667fa8fc5f22a1e7"},
+    {file = "codecraftai_credentials-1.6.0-py3-none-any.whl", hash = "sha256:cc0c463a0b6dc0b1343d48317c69a4fb7377a85913d17c3164c6fa3005264e2c"},
+    {file = "codecraftai_credentials-1.6.0.tar.gz", hash = "sha256:045c7f608f5f8f0193445e360f4b8267242609a222275d8fb8e3ab3153ea124d"},
 ]
 
 [package.dependencies]
@@ -855,20 +855,21 @@ requests = ">=2.32.4,<3.0.0"
 
 [[package]]
 name = "codecraftai-restclient-nebius"
-version = "1.3.0"
+version = "2.0.0"
 description = "Code Craft AI - Nebius REST client"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_restclient_nebius-1.3.0-py3-none-any.whl", hash = "sha256:e592c88607af80ea594f57efc2c1fd0a27ef43af1616ab6924da755bc3cd0728"},
-    {file = "codecraftai_restclient_nebius-1.3.0.tar.gz", hash = "sha256:8d3c764b18bf184e491e4c1ba3be6c24ff79009eb858e36618c8872271de3438"},
+    {file = "codecraftai_restclient_nebius-2.0.0-py3-none-any.whl", hash = "sha256:4658d846a47e3e3e054fef73b320afa75727b5007f6cd7ae552cef048072b8ce"},
+    {file = "codecraftai_restclient_nebius-2.0.0.tar.gz", hash = "sha256:c03ca10943d49ef00af00c9b3c19624059192af0b74623ae90f9b8c80afc2125"},
 ]
 
 [package.dependencies]
-codecraftai-credentials = ">=1.0.0,<2.0.0"
+codecraftai-credentials = ">=1.6.0,<2.0.0"
 codecraftai-foundations = ">=1.0.0,<2.0.0"
 codecraftai-restclient-base = ">=1.3.0,<2.0.0"
+cryptography = ">=42.0.0,<51.0.0"
 requests = ">=2.31.0"
 
 [[package]]
@@ -1465,4 +1466,4 @@ hypervisors = ["codecraftai-interop-hyperv", "codecraftai-interop-kubernetes", "
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "ca8d15b9c1d8063f21118c0a965cbea06d5ae006c04ff1ec1001a20d6574294e"
+content-hash = "badcbe681e518bcdb27cb783abf79cbd92d8c14bc45bd11f05555474c5cfae9a"

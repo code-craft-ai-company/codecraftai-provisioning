@@ -128,9 +128,11 @@ REST API (https://slurm.schedmd.com/rest_api.html) and JWT
   derives the accounting database credentials (`accounting.database.
   existingSecret`: "For moco/cwdb: auto-derived if not set"), and
   Self-Service has no field for one. The old in-venue bundle (MySQL
-  StatefulSet, "slurmctld" Deployment, "slurmd" DaemonSet) is not SUNK; it
-  is kept dormant only because released tests pin it (D25) and is proposed
-  for removal.
+  StatefulSet, "slurmctld" Deployment, "slurmd" DaemonSet) was not SUNK and
+  is removed (D81); destroy still deletes `sunk-slurmd` / `sunk-slurmctld` /
+  `sunk-mysql` objects labelled for the run, so runs applied before 1.8.0
+  are not stranded. `sub_mode="sunk"` without `SunkSettings` is refused at
+  validate, plan and apply.
 - Apply: Namespace → optional `<cluster>-nsscache-scim-secret` (key
   `nsscache-scim-auth-token`, run label) → refuse when another SunkCluster
   is active in the cluster ("Only one SunkCluster can be active in a
@@ -193,8 +195,8 @@ freshness is re-checked at each call and re-minted if expired.
   catalog.
 - Property tests: idempotent apply, inverse destroy, label round-trip
   identity for conformant inputs.
-- Sunk Slurm branch tested separately — legacy bundle determinism by
-  content hash; the SUNK Self-Service path (test_sunk_cluster.py) against a
+- Sunk Slurm branch tested separately — the legacy-object destroy and
+  inventory (test_sunk.py); the SUNK Self-Service path (test_sunk_cluster.py) against a
   fake Kubernetes REST client and a fake slurmrestd: render content, Secret
   labelling, readiness timeout, submission success/failure, destroy and
   secrets absent from logs/errors/results.

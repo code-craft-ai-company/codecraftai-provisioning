@@ -3,7 +3,8 @@
         :platform: Darwin, Linux, Unix, Windows
         :synopsis: Property-based (hypothesis) tests for the CoreWeave
                    workload provisioner — idempotent apply, destroy-as-
-                   inverse, label round-trip, and Sunk bundle determinism.
+                   inverse, label round-trip, and SunkCluster render
+                   determinism.
 
     .. moduleauthor:: Myron Walker <myron.walker@gmail.com>
 """
@@ -25,6 +26,9 @@ from ccai.provisioning.venues.coreweave.cwlabeltranslator import (
     CwLabelTranslator
 )
 from ccai.provisioning.venues.coreweave.cwsunkrenderer import CwSunkRenderer
+from ccai.provisioning.venues.coreweave.cwsunksettings import (
+    SunkNodeGroup, SunkSettings
+)
 from ccai.provisioning.venues.coreweave.cwvpnsidecar import CwVpnSidecar
 
 from ccai.tests.provisioning.venues.coreweave.testsupport import (
@@ -100,18 +104,29 @@ def test_label_round_trip_identity_for_conformant_inputs(tags: Dict[str, str]):
 
 @given(workload_names=st.lists(_job_name, min_size=0, max_size=4,
                                unique=True), constraints={"max_examples": 40})
-def test_sunk_bundle_hash_is_deterministic(workload_names: List[str]):
+def test_sunk_cluster_render_is_deterministic(workload_names: List[str]):
     """
-        The Sunk manifest bundle is a deterministic function of its inputs —
-        re-rendering yields the same content hash.
+        The SunkCluster manifest is a deterministic function of its inputs
+        (D81: replaces the removed legacy bundle's content-hash property) —
+        re-rendering yields the same manifest.
     """
+    nodes = [SunkNodeGroup(name="cpu-control-plane",
+                           instance_type="cd-gp-a192-genoa", count=1,
+                           control_plane=True)]
+    for name in workload_names:
+        nodes.append(SunkNodeGroup(name=name[:30].rstrip("-"),
+                                   instance_type="gd-8xh100ib-i128",
+                                   count=1))
+    settings = SunkSettings(cluster_name="ccai-slurm", nodes=nodes)
     renderer = CwSunkRenderer()
 
-    first = renderer.bundle_hash(namespace="default", run_id="run-1",
-                                 workload_names=list(workload_names))
-    second = renderer.bundle_hash(namespace="default", run_id="run-1",
-                                  workload_names=list(workload_names))
+    first = renderer.render_sunk_cluster(settings=settings,
+                                         namespace="default", run_id="run-1")
+    second = renderer.render_sunk_cluster(settings=settings,
+                                          namespace="default", run_id="run-1")
     assert first == second
+    assert [n["name"] for n in first["spec"]["nodes"]] == \
+        [n.name for n in nodes]
     return
 
 

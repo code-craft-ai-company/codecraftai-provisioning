@@ -30,17 +30,12 @@ from ccai.provisioning.venuedrivers import require_venue_driver
 require_venue_driver(venue="coreweave", driver_module="ccai.interop.kubernetes",
                      driver_distribution="codecraftai-interop-kubernetes")
 
-from ccai.interop.kubernetes.aspectskubernetes import (
-    AspectsKubernetes, DEFAULT_KUBERNETES_ASPECTS
-)
+from ccai.interop.kubernetes.aspectskubernetes import AspectsKubernetes
 from ccai.interop.kubernetes.exceptions.kuberneteserrors import (
     KubernetesResourceNotFoundError
 )
 from ccai.interop.kubernetes.kubernetesclient import KubernetesClient
-from ccai.interop.kubernetes.specs.workloadspec import WorkloadSpec
-from ccai.interop.kubernetes.specs.workloadspecs import (
-    DaemonSetSpec, DeploymentSpec, NamespaceSpec, StatefulSetSpec
-)
+from ccai.interop.kubernetes.specs.workloadspecs import NamespaceSpec
 
 from ccai.provisioning.model.cloud.plannedaction import PlannedAction
 from ccai.provisioning.model.cloud.plannedactionintent import (
@@ -99,15 +94,13 @@ _SCHEDULER_KINDS = frozenset({WorkloadVenueKind.SLURM.value,
                               WorkloadVenueKind.RAY.value,
                               WorkloadVenueKind.NOMAD.value})
 
-# The KubernetesClient primitive attribute that applies, reads and deletes
-# each kind of the rendered Sunk bundle.
-_SUNK_PRIMITIVES = {"StatefulSet": "statefulsets",
-                    "Deployment": "deployments",
-                    "DaemonSet": "daemonsets"}
-
-# The Sunk kinds whose primitive offers ``wait_for_ready`` (interop-kubernetes
-# 1.4.0 has no Deployment waiter).
-_SUNK_WAITABLE_KINDS = frozenset({"StatefulSet", "DaemonSet"})
+# The objects the pre-1.8.0 in-venue Sunk bundle applied (removed, D81),
+# in teardown order, with the KubernetesClient primitive that deletes each.
+# Releases before 1.8.0 labelled them with the run id, so destroy still
+# deletes the ones labelled for the run: upgrading strands nothing.
+_LEGACY_SUNK_OBJECTS = (("DaemonSet", "sunk-slurmd", "daemonsets"),
+                        ("Deployment", "sunk-slurmctld", "deployments"),
+                        ("StatefulSet", "sunk-mysql", "statefulsets"))
 
 # The aspects the SUNK sub-mode waits and calls with when the caller passes
 # no AspectsKubernetes (D31: the package default, overridable). A new SUNK
@@ -183,81 +176,6 @@ def _owned_by_run(*, info: Any, run_id: str) -> bool:
         rtnval = False
         return rtnval
     rtnval = labels.get(RUN_ID_LABEL, None) == run_id
-    return rtnval
-
-
-def _sunk_typed_spec(*, manifest: Dict[str, Any]) -> WorkloadSpec:
-    """
-        Translate one rendered Sunk manifest to the typed spec its
-        interop-kubernetes primitive applies.
-
-        The typed specs cannot carry everything a raw manifest can, so the
-        applied object differs from the rendered manifest in three ways:
-
-        - the container is named after the resource (``sunk-slurmd``, not
-          ``slurmd``);
-        - the pod selector is the primitive's ``ccai/managed`` +
-          ``ccai/spec-name`` labels; the rendered labels (run id and
-          ``app``) still go on the resource and the pod template;
-        - ``metadata.annotations`` are dropped. The only one rendered is
-          the controller's ``codecraftai-sunk-workloads`` workload-name list,
-          which nothing reads.
-
-        :param manifest: A manifest dict from :class:`CwSunkRenderer`.
-
-        :returns: A :class:`StatefulSetSpec`, :class:`DeploymentSpec` or
-            :class:`DaemonSetSpec`.
-
-        :raises: :class:`CwValidationError` for a kind the venue cannot
-            apply.
-    """
-    kind = manifest["kind"]
-    metadata = manifest["metadata"]
-    workload = manifest["spec"]
-    pod_spec = workload["template"]["spec"]
-
-    name = metadata["name"]
-    image = pod_spec["containers"][0]["image"]
-    labels = dict(metadata.get("labels", {}))
-    node_selector = dict(pod_spec.get("nodeSelector", {}))
-
-    if kind == "StatefulSet":
-        rtnval: WorkloadSpec = StatefulSetSpec(
-            name=name, image=image, service_name=workload["serviceName"],
-            replicas=workload.get("replicas", 1), labels=labels,
-            node_selector=node_selector)
-    elif kind == "Deployment":
-        rtnval = DeploymentSpec(name=name, image=image,
-                                replicas=workload.get("replicas", 1),
-                                labels=labels, node_selector=node_selector)
-    elif kind == "DaemonSet":
-        rtnval = DaemonSetSpec(name=name, image=image, labels=labels,
-                               node_selector=node_selector)
-    else:
-        err_msg_lines = ["The Sunk bundle holds a kind the CoreWeave venue "
-                         "cannot apply."]
-        err_msg_lines.append("KIND: {}".format(kind))
-        err_msg_lines.append("NAME: {}".format(name))
-        err_msg = os.linesep.join(err_msg_lines)
-        raise CwValidationError(err_msg)
-
-    return rtnval
-
-
-def _kubernetes_aspects(aspects: Any) -> AspectsKubernetes:
-    """
-        Pick the aspects to hand an interop-kubernetes primitive call.
-
-        :param aspects: The aspects the lifecycle verb was called with.
-
-        :returns: ``aspects`` when it is an :class:`AspectsKubernetes`,
-            otherwise :data:`DEFAULT_KUBERNETES_ASPECTS`.
-    """
-    if isinstance(aspects, AspectsKubernetes) is True:
-        rtnval = aspects
-        return rtnval
-
-    rtnval = DEFAULT_KUBERNETES_ASPECTS
     return rtnval
 
 
@@ -658,7 +576,6 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
 
             - ``sub_mode='sunk'`` without :class:`SunkSettings`: there is no
               SUNK cluster to create and nothing to submit the jobs with.
-              The pre-D80 bundle (:meth:`_apply_sunk`) stays dormant.
             - ``vpn_joins``: no Tailscale sidecar or auth key is wired into
               the rendered workloads, so the workloads would never join the
               tailnet (MYT-407).
@@ -668,16 +585,14 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
             :raises: :class:`CwValidationError` naming the refused feature.
         """
         if self._spec.sub_mode == "sunk" and self._spec.sunk is None:
-            err_msg_lines = ["The CoreWeave venue cannot apply sub_mode='sunk' "
-                             "without SunkSettings."]
+            err_msg_lines = ["sub_mode='sunk' requires SunkSettings: the "
+                             "CoreWeave venue provisions SUNK Self-Service "
+                             "from them."]
             err_msg_lines.append("Set CoreweaveWorkloadSpec.sunk: the SUNK "
                                  "Self-Service cluster (cluster_name, node "
                                  "groups) and the slurmrestd settings "
                                  "(restd_url, slurm_user, token source) the "
                                  "Slurm jobs are submitted with.")
-            err_msg_lines.append("The pre-D80 in-venue bundle (a MySQL "
-                                 "StatefulSet with no root-password setting) "
-                                 "is not SUNK and is never applied.")
             err_msg = os.linesep.join(err_msg_lines)
             raise CwValidationError(err_msg)
 
@@ -713,6 +628,10 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
         if aspects is None:
             aspects = Aspects()
 
+        # sub_mode='sunk' without SunkSettings has nothing to plan.
+        if self._spec.sub_mode == "sunk":
+            self._reject_unimplemented_features()
+
         kube = self._ensure_kubernetes_client(aspects=aspects)
         namespace = self._spec.namespace
 
@@ -730,14 +649,10 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                                          resource_kind="Namespace",
                                          resource_name=namespace))
 
-        if self._spec.sub_mode == "sunk" and self._spec.sunk is not None:
+        if self._spec.sub_mode == "sunk":
             sunk_actions = self._plan_sunk_cluster(kube=kube,
                                                    namespace=namespace,
                                                    aspects=aspects)
-            for entry in sunk_actions:
-                actions.append(entry)
-        elif self._spec.sub_mode == "sunk":
-            sunk_actions = self._plan_sunk(kube=kube, namespace=namespace)
             for entry in sunk_actions:
                 actions.append(entry)
         else:
@@ -794,36 +709,6 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
 
         return actions
 
-    def _plan_sunk(self, *, kube: KubernetesClient,
-                   namespace: str) -> List[PlannedAction]:
-        """
-            Plan the Sunk Slurm-on-K8s manifest bundle: CREATE for each
-            manifest whose resource is absent, SKIP for one that exists.
-
-            :param kube: The :class:`KubernetesClient`.
-            :param namespace: The target namespace.
-
-            :returns: A list of :class:`PlannedAction` entries.
-        """
-        actions: List[PlannedAction] = []
-        workload_names = [job.name for job in self._spec.jobs]
-        bundle = self._sunk.render(namespace=namespace,
-                                   run_id=self._spec.run_id,
-                                   workload_names=workload_names)
-        for manifest in bundle:
-            kind = manifest["kind"]
-            name = manifest["metadata"]["name"]
-            primitive = getattr(kube, _SUNK_PRIMITIVES[kind])
-            present = self._resource_present(
-                getter=lambda primitive=primitive, name=name: primitive.get(
-                    name=name, namespace=namespace))
-            intent = PlannedActionIntent.SKIP
-            if present is False:
-                intent = PlannedActionIntent.CREATE
-            actions.append(PlannedAction(intent=intent, resource_kind=kind,
-                                         resource_name=name))
-        return actions
-
     def _resource_present(self, *, getter: Any) -> bool:
         """
             Probe whether a Kubernetes resource exists.
@@ -851,9 +736,9 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
             Apply the declared resources to the CKS cluster.
 
             The apply order is namespace ensure -> shared-FS PVCs ->
-            Deployments / Jobs / StatefulSets -> Services. When
-            ``sub_mode="sunk"`` the Sunk manifest bundle is applied instead
-            of the per-workload resources (see :meth:`_apply_sunk`). A
+            Deployments / Jobs -> Services. When ``sub_mode="sunk"`` the
+            SUNK Self-Service cluster is applied and the jobs are submitted
+            to it instead (see :meth:`_apply_sunk_cluster`). A
             workload carrying a :class:`VPNJoinSpec` gets a userspace-mode
             Tailscale sidecar.
 
@@ -988,61 +873,6 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
 
         return created
 
-    def _apply_sunk(self, *, kube: KubernetesClient, namespace: str,
-                    run_id: str, aspects: Any) -> List[ProvisionedResource]:
-        """
-            Apply the LEGACY pre-D80 Sunk manifest bundle.
-
-            Dormant and kept only because released tests pin it (D25):
-            :meth:`apply` uses :meth:`_apply_sunk_cluster`. The bundle is
-            not SUNK (see :class:`CwSunkRenderer`).
-
-            Each rendered manifest is translated to its typed spec (see
-            :func:`_sunk_typed_spec`) and applied, in render order, through
-            the StatefulSet, Deployment or DaemonSet primitive. The rendered
-            labels carry this run's run-id label, so :meth:`destroy` and
-            :meth:`inventory` find the objects. The CoreWeave venue never
-            calls the Kubernetes API directly.
-
-            :param kube: The :class:`KubernetesClient`.
-            :param namespace: The target namespace.
-            :param run_id: The ccai run identifier.
-            :param aspects: The apply aspects. An :class:`AspectsKubernetes`
-                is forwarded to every primitive call and makes apply wait
-                (``wait_for_ready``) for the StatefulSet and the DaemonSet;
-                otherwise the interop defaults apply and nothing is waited
-                for.
-
-            :returns: A list of :class:`ProvisionedResource` entries, one per
-                applied object.
-
-            :raises: ``KubernetesConflictError`` when a same-named object not
-                managed by codecraftai exists; ``KubernetesWaitTimeoutError``
-                when a waited-for object is not ready in time.
-        """
-        kube_aspects = _kubernetes_aspects(aspects)
-        wait_for_ready = isinstance(aspects, AspectsKubernetes)
-
-        workload_names = [job.name for job in self._spec.jobs]
-        bundle = self._sunk.render(namespace=namespace, run_id=run_id,
-                                   workload_names=workload_names)
-
-        created: List[ProvisionedResource] = []
-        for manifest in bundle:
-            kind = manifest["kind"]
-            typed_spec = _sunk_typed_spec(manifest=manifest)
-            primitive = getattr(kube, _SUNK_PRIMITIVES[kind])
-            info = primitive.apply(spec=typed_spec, namespace=namespace,
-                                   aspects=kube_aspects)
-            if wait_for_ready is True and kind in _SUNK_WAITABLE_KINDS:
-                primitive.wait_for_ready(name=info.name, namespace=namespace,
-                                         aspects=kube_aspects)
-            created.append(ProvisionedResource(
-                kind=kind, name=info.name, venue_id=info.name,
-                attributes={"sub_mode": "sunk"}))
-
-        return created
-
     # ------------------------------------------------------------------
     # destroy
     # ------------------------------------------------------------------
@@ -1086,10 +916,10 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                 sunk_gone = self._destroy_sunk_cluster(
                     kube=kube, namespace=namespace, run_id=self._spec.run_id,
                     aspects=aspects, sweep=sweep)
-            # The legacy names are still checked: an object of that name is
-            # deleted only when it carries this run's label.
-            self._destroy_sunk(kube=kube, namespace=namespace,
-                               run_id=self._spec.run_id)
+            # Objects a pre-1.8.0 release applied for the run (labelled
+            # with its run id) are deleted too, with or without SunkSettings.
+            self._destroy_legacy_sunk_objects(kube=kube, namespace=namespace,
+                                              run_id=self._spec.run_id)
         else:
             # Only resources carrying this run's run-id label are deleted:
             # a same-named workload of another run or of the operator is
@@ -1162,19 +992,15 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
 
         return
 
-    def _destroy_sunk(self, *, kube: KubernetesClient, namespace: str,
-                      run_id: str) -> None:
+    def _destroy_legacy_sunk_objects(self, *, kube: KubernetesClient,
+                                     namespace: str, run_id: str) -> None:
         """
-            Tear down the Sunk Slurm-on-K8s manifest bundle in reverse
-            render order.
-
-            The bundle is re-rendered deterministically so every manifest
-            it produced at apply-time is matched through the owning
-            Kubernetes primitive. The Sunk names are fixed
-            (``sunk-mysql``, ``sunk-slurmctld``, ``sunk-slurmd``), so each
-            object is deleted only when it carries this run's run-id label
-            (MYT-077): a same-named object of another run or of the
-            operator is left alone.
+            Delete the objects of the removed pre-1.8.0 Sunk bundle
+            (``sunk-slurmd`` DaemonSet, ``sunk-slurmctld`` Deployment,
+            ``sunk-mysql`` StatefulSet) that carry this run's run-id label,
+            so a run applied by an older release is not stranded. Same-named
+            objects of another run or of the operator are left alone
+            (MYT-077); absent objects are already destroyed.
 
             :param kube: The :class:`KubernetesClient`.
             :param namespace: The target namespace.
@@ -1182,14 +1008,8 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
 
             :returns: ``None``.
         """
-        workload_names = [job.name for job in self._spec.jobs]
-        bundle = self._sunk.render(namespace=namespace, run_id=run_id,
-                                   workload_names=workload_names)
-
-        for manifest in reversed(bundle):
-            kind = manifest["kind"]
-            name = manifest["metadata"]["name"]
-            primitive = getattr(kube, _SUNK_PRIMITIVES[kind])
+        for _kind, name, attribute in _LEGACY_SUNK_OBJECTS:
+            primitive = getattr(kube, attribute)
             self._delete_if_owned(primitive=primitive, name=name,
                                   namespace=namespace, run_id=run_id)
 
@@ -1262,7 +1082,9 @@ class CoreweaveWorkloadProvisioner(WorkloadProvisioner):
                 kind="Deployment", name=dep_info.name,
                 venue_id=dep_info.name, attributes={}))
 
-        # The Sunk bundle's MySQL StatefulSet and slurmd DaemonSet.
+        # StatefulSets and DaemonSets: the run applies none any more, but a
+        # pre-1.8.0 Sunk bundle (sunk-mysql, sunk-slurmd) left for the run is
+        # listed until destroy removes it.
         statefulsets = kube.statefulsets.list(namespace=namespace,
                                               label_selector=label_selector)
         for sts_info in statefulsets:

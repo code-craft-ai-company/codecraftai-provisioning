@@ -86,8 +86,8 @@ def basic_spec(*, with_vpn: bool = False,
     instance = CloudInstance(
         name="inst-a", profile_ref="default", image=image,
         size=instance_size, subnet="sub-a",
-        # No instance security_groups: Nebius rejects them until the
-        # restclient can attach a group to a VM NIC (D42 P4, MYT-227).
+        # No instance security_groups by default; tests attach "sg-a"
+        # where they need it (MYT-227).
         keypair="kp-a", vpn_join=vpn_join, accelerators=accelerators,
         interconnect=interconnect, placement_group=placement_group,
     )

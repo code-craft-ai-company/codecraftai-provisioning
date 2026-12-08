@@ -1060,3 +1060,37 @@ def test_apply_right_after_destroy_waits_out_the_old_cluster():
     assert "deletionTimestamp" not in created["metadata"]
     assert len(api.methods(method="POST", contains="/sunkclusters")) == 1
     return
+
+
+class _LegacyObject:
+    """
+        A typed-spec stand-in for an object a pre-1.8.0 release applied.
+    """
+
+    def __init__(self, *, name: str, labels: Dict[str, str]) -> None:
+        self.name = name
+        self.labels = dict(labels)
+        return
+
+
+def test_destroy_with_settings_removes_legacy_objects_of_the_run():
+    """
+        Upgrade path (D81): destroy of a spec with SunkSettings also deletes
+        the sunk-* objects an older release applied for the run, and keeps
+        those of another run.
+    """
+    provisioner, kube, _, _ = make_sunk_world()
+    kube.statefulsets.apply(spec=_LegacyObject(
+        name="sunk-mysql", labels={RUN_ID_LABEL: "run-0001"}),
+        namespace="default")
+    kube.daemonsets.apply(spec=_LegacyObject(
+        name="sunk-slurmd", labels={RUN_ID_LABEL: "another-run"}),
+        namespace="default")
+
+    provisioner.destroy(aspects=_confirming())
+
+    with testbase.raises(KeyError):
+        kube.statefulsets.get(name="sunk-mysql", namespace="default")
+    assert kube.daemonsets.get(name="sunk-slurmd",
+                               namespace="default").name == "sunk-slurmd"
+    return
