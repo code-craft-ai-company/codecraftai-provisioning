@@ -17,7 +17,8 @@
 - [x] 6. Implement `CwManifestRenderer.render(workload_spec, run_id)` for
   Deployments, StatefulSets, Jobs, Services, Ingresses, Secrets, PVCs.
 - [x] 7. Implement `CwSunkRenderer.render(workload_spec, run_id)` for the
-  Sunk Slurm-on-K8s manifest bundle.
+  Sunk Slurm-on-K8s manifest bundle. (superseded by task 27; the bundle was
+  removed in D81)
 - [x] 8. Implement `CwVpnSidecar.render(vpn_join, pod_template)` and the
   alternative `render_subnet_router_daemonset(vpn_join)`.
 
@@ -47,7 +48,8 @@
 - [x] 18. `test_apply_idempotent`.
 - [x] 19. `test_destroy_is_inverse_of_apply`.
 - [x] 20. `test_label_round_trip_identity_for_conformant_inputs`.
-- [x] 21. `test_sunk_manifest_bundle_content_hash_deterministic`.
+- [x] 21. `test_sunk_manifest_bundle_content_hash_deterministic`. (D81:
+  now `test_sunk_cluster_render_is_deterministic`)
 - [x] 22. `test_vpn_sidecar_vs_subnet_router_branch`.
 - [x] 23. `test_validate_rejects_slurm_ray_nomad_without_sunk`.
 
@@ -59,6 +61,8 @@
   slurmrestd submission with a JWT, job ids/states in the result.
 - [x] 29. Destroy and inventory of the SunkCluster and Secret.
 - [x] 30. `test_sunk_cluster.py` with fakes.
+- [x] 32. Remove the legacy in-venue bundle; keep deleting its run-labelled
+  objects on destroy (D81).
 - [ ] 31. Run against a real CoreWeave SUNK Self-Service cluster (needs an
   account).
 

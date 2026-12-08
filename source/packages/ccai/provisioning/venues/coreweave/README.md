@@ -129,16 +129,19 @@ SunkCluster it polls until the object is gone (`completion_timeout` /
 (`ProvisioningDestroyError`) and the namespace is then kept. Otherwise the
 namespace is deleted if the run owns it. SunkClusters being deleted do not
 count as "another active SunkCluster", and apply waits out the run's own
-deleting SunkCluster before creating it again. The legacy
-names `sunk-mysql` / `sunk-slurmctld` / `sunk-slurmd` are still deleted only
-when labelled for the run. `inventory` lists the run's SunkCluster (with
+deleting SunkCluster before creating it again.
+
+Upgrading from a release before 1.8.0: the old in-venue bundle (`sunk-mysql`
+StatefulSet, `sunk-slurmctld` Deployment, `sunk-slurmd` DaemonSet) is no
+longer rendered, planned or applied, but `destroy` of a `sub_mode="sunk"`
+spec (with or without `SunkSettings`) still deletes those objects when they
+carry the run's label, and `inventory` still lists them, so nothing an older
+release created is stranded. A `sub_mode="sunk"` spec without
+`SunkSettings` is refused by `validate`, `plan` and `apply`. `inventory` lists the run's SunkCluster (with
 its `ready` state) and SCIM Secret.
 
 Tokens, keys and passwords never appear in logs, errors, plans, results or
 `repr`.
-
-The pre-D80 `CwSunkRenderer.render` bundle and `_apply_sunk` are not SUNK
-and are kept dormant only because released tests pin them (D25).
 
 ## See also
 

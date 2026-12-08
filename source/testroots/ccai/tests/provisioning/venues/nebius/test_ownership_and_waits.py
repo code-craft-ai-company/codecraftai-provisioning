@@ -123,13 +123,33 @@ def test_reapply_does_not_rewrite_unchanged_rules() -> None:
     return
 
 
-def test_instance_security_groups_are_rejected() -> None:
+def test_instance_security_groups_are_attached() -> None:
     """
-        MYT-227 (D42 P4): instance security groups cannot be attached yet;
-        validate and apply refuse them, and apply creates nothing.
+        MYT-227 (D47 lifted, D81): validate accepts instance security
+        groups; apply creates the declared group and attaches it to the
+        instance's network interface.
     """
     spec = basic_spec()
     spec.instances[0].security_groups = ["sg-a"]
+    client = MockNebiusClient()
+    provisioner = NebiusCloudProvisioner(venue=_venue(), client=client,
+                                         spec=spec)
+    provisioner.validate(aspects=_aspects())
+    provisioner.apply(aspects=_aspects())
+
+    assert len(client.state.security_groups) == 1
+    sg_id = client.state.security_groups[0].id
+    assert client.state.vms[0].security_group_ids == [sg_id]
+    return
+
+
+def test_undeclared_instance_security_group_is_refused() -> None:
+    """
+        MYT-227: an instance naming a security group the spec does not
+        declare is refused by validate and apply, and nothing is created.
+    """
+    spec = basic_spec()
+    spec.instances[0].security_groups = ["sg-missing"]
     client = MockNebiusClient()
     provisioner = NebiusCloudProvisioner(venue=_venue(), client=client,
                                          spec=spec)

@@ -1,6 +1,6 @@
 [project]
 name = "codecraftai-provisioning"
-version = "1.7.0"
+version = "1.8.0"
 description = "Code Craft AI - Provisioning Package"
 readme = "README.rst"
 license = "LicenseRef-CodeCraftAI-Source-Available"
@@ -31,7 +31,7 @@ dependencies = [
     "codecraftai-restclient-coreweave>=1.0.0,<2.0.0",
     "codecraftai-restclient-lambdalabs>=1.0.0,<2.0.0",
     "codecraftai-restclient-crusoe>=1.3.0,<2.0.0",
-    "codecraftai-restclient-nebius>=1.0.0,<2.0.0",
+    "codecraftai-restclient-nebius>=2.0.0,<3.0.0",
     "codecraftai-restclient-runpod>=2.0.0,<3.0.0",
     "codecraftai-restclient-oracle>=1.0.0,<2.0.0",
     "codecraftai-restclient-proxmox>=1.4.0,<2.0.0",
